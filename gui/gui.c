@@ -1,0 +1,846 @@
+#include <stdint.h>
+#include "gui.h"
+#include "font.h"
+#include "wallpaper.h"
+#include "../apps/lunsole.h"
+#include "../drivers/mouse.h"
+#include "../drivers/keyboard.h"
+#include "../drivers/timer.h"
+#include "../kernel/loader.h"
+#include "../kernel/fs.h"
+
+#define WIDTH 1024
+#define HEIGHT 768
+#define FRAME_PIXELS (WIDTH * HEIGHT)
+#define TASKBAR_Y 718
+#define WINDOW_WIDTH 600
+#define WINDOW_HEIGHT 400
+#define CURSOR_RADIUS 3
+#define MAX_DIRTY 24
+#define APP_TOP 40
+#define MENU_X 16
+#define MENU_Y 438
+#define MENU_WIDTH 258
+#define MENU_HEIGHT 280
+#define MENU_ROW_Y 462
+#define MENU_ROW_HEIGHT 44
+#define MENU_ROW_STEP 50
+#define APP_TRANSPARENT 0xFF000000U
+
+#define INK 0x00132218U
+#define DEEP_GREEN 0x0011261CU
+#define GREEN 0x002B5735U
+#define CREAM 0x00F5F5DEU
+#define LIGHT_GREEN 0x00BDD9A9U
+#define GOLD 0x00FFD700U
+#define WHITE 0x00FFFDF0U
+#define RED 0x00D54C3EU
+
+struct video_info {
+    uint32_t address;
+    uint32_t pitch;
+};
+
+static uint32_t *const frame = (uint32_t *)0x00100000;
+static uint32_t *const wallpaper = (uint32_t *)0x00400000;
+static uint32_t *const app_layer = (uint32_t *)0x01200000;
+static volatile uint8_t *video;
+static uint32_t video_pitch;
+static int32_t cursor_x;
+static int32_t cursor_y;
+static int32_t window_x;
+static int32_t window_y;
+static int32_t drag_dx;
+static int32_t drag_dy;
+static uint8_t previous_buttons;
+static uint8_t menu_open;
+static uint8_t active_window;
+static uint8_t dragging;
+static uint8_t mouse_failed;
+struct rectangle {
+    int32_t left;
+    int32_t top;
+    int32_t right;
+    int32_t bottom;
+};
+
+static struct rectangle dirty_rects[MAX_DIRTY];
+static uint32_t dirty_count;
+static struct rectangle clip;
+static uint32_t shown_minute;
+static uint8_t app_active;
+static uint8_t app_layer_ready;
+static uint8_t app_has_pixels;
+static uint8_t app_exit_requested;
+static struct rectangle app_bounds;
+static char app_keys[64];
+static uint8_t app_key_head;
+static uint8_t app_key_tail;
+static int32_t app_click_x;
+static int32_t app_click_y;
+static uint8_t app_click_pending;
+struct app_mouse_event {
+    int32_t x;
+    int32_t y;
+    uint32_t buttons;
+};
+static struct app_mouse_event app_mouse_events[128];
+static uint8_t app_mouse_head;
+static uint8_t app_mouse_tail;
+static uint8_t saved_layer_ready;
+static uint8_t saved_has_pixels;
+static struct rectangle saved_bounds;
+
+static const uint32_t image_palette[16] = {
+    0x0008100CU, 0x00103420U, 0x00246430U, 0x0010442CU,
+    0x00B43020U, 0x003C7C3CU, 0x00686424U, 0x00E4ECCC,
+    0x00687864U, 0x0098C07CU, 0x0068AC40U, 0x00C0E0A8U,
+    0x00F07440U, 0x00D4AC28U, 0x00F8DC48U, 0x00FCFCECU
+};
+
+static void outw(uint16_t port, uint16_t value)
+{
+    __asm__ volatile ("outw %0, %1" : : "a"(value), "Nd"(port));
+}
+
+static void copy_pixels(void *destination, const void *source, uint32_t count)
+{
+    __asm__ volatile ("cld; rep movsl" : "+D"(destination), "+S"(source), "+c"(count) : : "memory");
+}
+
+static uint8_t intersects(struct rectangle a, struct rectangle b)
+{
+    return a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
+}
+
+static struct rectangle rectangle_union(struct rectangle a, struct rectangle b)
+{
+    struct rectangle result;
+    result.left = a.left < b.left ? a.left : b.left;
+    result.top = a.top < b.top ? a.top : b.top;
+    result.right = a.right > b.right ? a.right : b.right;
+    result.bottom = a.bottom > b.bottom ? a.bottom : b.bottom;
+    return result;
+}
+
+static uint32_t rectangle_area(struct rectangle r)
+{
+    return (uint32_t)(r.right - r.left) * (uint32_t)(r.bottom - r.top);
+}
+
+static void invalidate(int32_t x, int32_t y, int32_t width, int32_t height)
+{
+    struct rectangle next;
+    if (width <= 0 || height <= 0) return;
+    next.left = x < 0 ? 0 : x;
+    next.top = y < 0 ? 0 : y;
+    next.right = x + width > WIDTH ? WIDTH : x + width;
+    next.bottom = y + height > HEIGHT ? HEIGHT : y + height;
+    if (next.left >= next.right || next.top >= next.bottom) return;
+
+    for (uint32_t i = 0; i < dirty_count;) {
+        if (intersects(next, dirty_rects[i])) {
+            next = rectangle_union(next, dirty_rects[i]);
+            dirty_rects[i] = dirty_rects[--dirty_count];
+            i = 0;
+        } else {
+            i++;
+        }
+    }
+    if (dirty_count < MAX_DIRTY) {
+        dirty_rects[dirty_count++] = next;
+    } else {
+        uint32_t best = 0;
+        uint32_t best_growth = 0xFFFFFFFFU;
+        for (uint32_t i = 0; i < dirty_count; i++) {
+            struct rectangle merged = rectangle_union(next, dirty_rects[i]);
+            uint32_t growth = rectangle_area(merged) - rectangle_area(dirty_rects[i]);
+            if (growth < best_growth) {
+                best_growth = growth;
+                best = i;
+            }
+        }
+        dirty_rects[best] = rectangle_union(next, dirty_rects[best]);
+    }
+}
+
+static void invalidate_cursor(int32_t x, int32_t y)
+{
+    invalidate(x - CURSOR_RADIUS, y - CURSOR_RADIUS, CURSOR_RADIUS * 2 + 1, CURSOR_RADIUS * 2 + 1);
+}
+
+static void invalidate_window(void)
+{
+    invalidate(window_x, window_y, WINDOW_WIDTH + 5, WINDOW_HEIGHT + 5);
+}
+
+static void pixel(int32_t x, int32_t y, uint32_t color)
+{
+    if (x >= clip.left && x < clip.right && y >= clip.top && y < clip.bottom) {
+        frame[(uint32_t)y * WIDTH + (uint32_t)x] = color;
+    }
+}
+
+void gui_rect(int32_t x, int32_t y, int32_t width, int32_t height, uint32_t color)
+{
+    int32_t left = x < clip.left ? clip.left : x;
+    int32_t top = y < clip.top ? clip.top : y;
+    int32_t right = x + width > clip.right ? clip.right : x + width;
+    int32_t bottom = y + height > clip.bottom ? clip.bottom : y + height;
+    if (left >= right || top >= bottom) return;
+    for (int32_t py = top; py < bottom; py++) {
+        uint32_t *row = frame + (uint32_t)py * WIDTH;
+        for (int32_t px = left; px < right; px++) row[px] = color;
+    }
+}
+
+void gui_draw_text(int32_t x, int32_t y, const char *text, uint32_t color)
+{
+    if (y >= clip.bottom || y + 14 <= clip.top) return;
+    while (*text != '\0' && x < clip.right) {
+        if (x + 10 > clip.left) {
+            for (uint32_t row = 0; row < 7; row++) {
+                uint8_t bits = font_row(*text, row);
+                for (uint32_t col = 0; col < 5; col++) {
+                    if (bits & (1U << (4 - col))) {
+                        gui_rect(x + (int32_t)col * 2, y + (int32_t)row * 2, 2, 2, color);
+                    }
+                }
+            }
+        }
+        x += 12;
+        text++;
+    }
+}
+
+static uint8_t app_clip_rectangle(int64_t x, int64_t y, int64_t width, int64_t height, struct rectangle *result)
+{
+    int64_t right;
+    int64_t bottom;
+    if (width <= 0 || height <= 0) return 0;
+    right = x + width;
+    bottom = y + height;
+    if (right <= 0 || x >= WIDTH || bottom <= APP_TOP || y >= TASKBAR_Y) return 0;
+    result->left = x < 0 ? 0 : (int32_t)x;
+    result->top = y < APP_TOP ? APP_TOP : (int32_t)y;
+    result->right = right > WIDTH ? WIDTH : (int32_t)right;
+    result->bottom = bottom > TASKBAR_Y ? TASKBAR_Y : (int32_t)bottom;
+    return result->left < result->right && result->top < result->bottom;
+}
+
+static void app_prepare_layer(void)
+{
+    if (app_layer_ready) return;
+    for (uint32_t i = 0; i < FRAME_PIXELS; i++) app_layer[i] = APP_TRANSPARENT;
+    app_layer_ready = 1;
+}
+
+static void app_fill(struct rectangle rect, uint32_t color)
+{
+    for (int32_t y = rect.top; y < rect.bottom; y++) {
+        uint32_t *row = app_layer + (uint32_t)y * WIDTH;
+        for (int32_t x = rect.left; x < rect.right; x++) row[x] = color & 0x00FFFFFFU;
+    }
+}
+
+static void app_mark(struct rectangle rect)
+{
+    if (app_has_pixels) app_bounds = rectangle_union(app_bounds, rect);
+    else {
+        app_bounds = rect;
+        app_has_pixels = 1;
+    }
+    invalidate(rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top);
+}
+
+void gui_app_begin(void)
+{
+    app_active = 1;
+    app_layer_ready = 0;
+    app_has_pixels = 0;
+    app_exit_requested = 0;
+    app_key_head = 0;
+    app_key_tail = 0;
+    app_click_pending = 0;
+    app_mouse_head = 0;
+    app_mouse_tail = 0;
+    dragging = 0;
+}
+
+void gui_app_end(void)
+{
+    if (app_has_pixels) {
+        invalidate(app_bounds.left, app_bounds.top, app_bounds.right - app_bounds.left, app_bounds.bottom - app_bounds.top);
+    }
+    app_active = 0;
+    app_layer_ready = 0;
+    app_has_pixels = 0;
+    app_exit_requested = 0;
+}
+
+void gui_app_rect(int32_t x, int32_t y, int32_t width, int32_t height, uint32_t color)
+{
+    struct rectangle rect;
+    if (!app_active || !app_clip_rectangle(x, y, width, height, &rect)) return;
+    app_prepare_layer();
+    app_fill(rect, color);
+    app_mark(rect);
+}
+
+void gui_app_draw_text(int32_t x, int32_t y, const char *text, uint32_t color)
+{
+    struct rectangle glyph;
+    struct rectangle drawn;
+    uint8_t has_glyph = 0;
+    int64_t cursor = x;
+
+    if (!app_active || text == 0 || y >= TASKBAR_Y || (int64_t)y + 14 <= APP_TOP) return;
+    for (uint32_t i = 0; i < 256 && text[i] != '\0'; i++, cursor += 12) {
+        if (cursor >= WIDTH) break;
+        if (cursor + 10 <= 0) continue;
+        for (uint32_t row = 0; row < 7; row++) {
+            uint8_t bits = font_row(text[i], row);
+            for (uint32_t column = 0; column < 5; column++) {
+                if ((bits & (1U << (4 - column))) &&
+                    app_clip_rectangle(cursor + (int64_t)column * 2, (int64_t)y + (int64_t)row * 2, 2, 2, &glyph)) {
+                    app_prepare_layer();
+                    app_fill(glyph, color);
+                    if (has_glyph) drawn = rectangle_union(drawn, glyph);
+                    else {
+                        drawn = glyph;
+                        has_glyph = 1;
+                    }
+                }
+            }
+        }
+    }
+    if (has_glyph) app_mark(drawn);
+}
+
+static void draw_app_layer(struct rectangle rect)
+{
+    if (rect.top < APP_TOP) rect.top = APP_TOP;
+    if (rect.bottom > TASKBAR_Y) rect.bottom = TASKBAR_Y;
+    for (int32_t y = rect.top; y < rect.bottom; y++) {
+        uint32_t offset = (uint32_t)y * WIDTH;
+        for (int32_t x = rect.left; x < rect.right; x++) {
+            uint32_t color = app_layer[offset + (uint32_t)x];
+            if (color != APP_TRANSPARENT) frame[offset + (uint32_t)x] = color;
+        }
+    }
+}
+
+static void draw_small_text(int32_t x, int32_t y, const char *text, uint32_t color)
+{
+    while (*text != '\0') {
+        for (uint32_t row = 0; row < 7; row++) {
+            uint8_t bits = font_row(*text, row);
+            for (uint32_t col = 0; col < 5; col++) {
+                if (bits & (1U << (4 - col))) gui_rect(x + (int32_t)col, y + (int32_t)row, 1, 1, color);
+            }
+        }
+        x += 6;
+        text++;
+    }
+}
+
+static void draw_wallpaper(void)
+{
+    for (int32_t y = 0; y < HEIGHT; y++) {
+        uint32_t red = 12U + (uint32_t)y * 10U / HEIGHT;
+        uint32_t green = 57U + (uint32_t)y * 23U / HEIGHT;
+        uint32_t blue = 35U + (uint32_t)y * 13U / HEIGHT;
+        gui_rect(0, y, WIDTH, 1, (red << 16) | (green << 8) | blue);
+    }
+    for (uint32_t y = 0; y < 80; y++) {
+        for (uint32_t x = 0; x < 80; x++) {
+            uint8_t packed = wallpaper_lemon[(y * 80 + x) / 2];
+            uint8_t color = (x & 1) ? packed & 0x0F : packed >> 4;
+            if (color != 3) gui_rect(312 + (int32_t)x * 5, 155 + (int32_t)y * 5, 5, 5, image_palette[color]);
+        }
+    }
+    gui_rect(0, 0, WIDTH, 40, DEEP_GREEN);
+    gui_rect(0, 38, WIDTH, 2, GOLD);
+    gui_rect(0, TASKBAR_Y, WIDTH, 50, DEEP_GREEN);
+    gui_rect(0, TASKBAR_Y, WIDTH, 2, GOLD);
+    gui_rect(16, 727, 128, 32, INK);
+    gui_rect(18, 727, 124, 30, GOLD);
+    gui_draw_text(56, 735, "LUMO", DEEP_GREEN);
+    draw_small_text(858, 740, "LuCore v0.1", LIGHT_GREEN);
+}
+
+static void restore_background(struct rectangle rect)
+{
+    uint32_t width = (uint32_t)(rect.right - rect.left);
+    for (int32_t y = rect.top; y < rect.bottom; y++) {
+        uint32_t offset = (uint32_t)y * WIDTH + (uint32_t)rect.left;
+        copy_pixels(frame + offset, wallpaper + offset, width);
+    }
+}
+
+static void present_rect(struct rectangle rect)
+{
+    uint32_t width = (uint32_t)(rect.right - rect.left);
+    for (int32_t y = rect.top; y < rect.bottom; y++) {
+        uint32_t source_offset = (uint32_t)y * WIDTH + (uint32_t)rect.left;
+        uint32_t video_offset = (uint32_t)y * video_pitch + (uint32_t)rect.left * 4;
+        copy_pixels((void *)(video + video_offset), frame + source_offset, width);
+    }
+}
+
+static uint32_t cursor_color(int32_t dx, int32_t dy, uint32_t background)
+{
+    uint32_t outer = 0;
+    uint32_t inner = 0;
+    for (int32_t sy = 0; sy < 4; sy++) {
+        for (int32_t sx = 0; sx < 4; sx++) {
+            int32_t x = dx * 8 + sx * 2 - 3;
+            int32_t y = dy * 8 + sy * 2 - 3;
+            int32_t distance = x * x + y * y;
+            if (distance <= 28 * 28) {
+                outer++;
+                if (distance <= 20 * 20) inner++;
+            }
+        }
+    }
+    if (!outer) return background;
+    uint32_t outline = outer - inner;
+    uint32_t behind = 16 - outer;
+    uint32_t red = (inner * 255 + outline * 12 + behind * ((background >> 16) & 255) + 8) / 16;
+    uint32_t green = (inner * 253 + outline * 27 + behind * ((background >> 8) & 255) + 8) / 16;
+    uint32_t blue = (inner * 240 + outline * 16 + behind * (background & 255) + 8) / 16;
+    return (red << 16) | (green << 8) | blue;
+}
+
+static void draw_cursor(void)
+{
+    for (int32_t y = -CURSOR_RADIUS; y <= CURSOR_RADIUS; y++) {
+        for (int32_t x = -CURSOR_RADIUS; x <= CURSOR_RADIUS; x++) {
+            int32_t px = cursor_x + x;
+            int32_t py = cursor_y + y;
+            if (px >= clip.left && px < clip.right && py >= clip.top && py < clip.bottom) {
+                uint32_t background = frame[(uint32_t)py * WIDTH + (uint32_t)px];
+                pixel(px, py, cursor_color(x, y, background));
+            }
+        }
+    }
+}
+
+static void draw_clock(uint32_t seconds)
+{
+    uint32_t hours = (seconds / 3600) % 24;
+    uint32_t minutes = (seconds / 60) % 60;
+    char clock[6];
+    clock[0] = (char)('0' + hours / 10);
+    clock[1] = (char)('0' + hours % 10);
+    clock[2] = ':';
+    clock[3] = (char)('0' + minutes / 10);
+    clock[4] = (char)('0' + minutes % 10);
+    clock[5] = '\0';
+    gui_draw_text(938, 735, clock, WHITE);
+}
+
+static void draw_menu(void)
+{
+    static const char *const labels[5] = { "Lunsole", "Lext", "FileMan", "Settings", "Shutdown" };
+    static const uint32_t colors[5] = { GOLD, 0x00E0A644U, 0x0066A778U, 0x007C9EB2U, 0x00D56B55U };
+    gui_rect(MENU_X, MENU_Y, MENU_WIDTH, MENU_HEIGHT, INK);
+    gui_rect(MENU_X + 2, MENU_Y + 2, MENU_WIDTH - 4, MENU_HEIGHT - 4, CREAM);
+    gui_rect(MENU_X + 6, MENU_Y + 6, MENU_WIDTH - 12, 20, GREEN);
+    draw_small_text(MENU_X + 14, MENU_Y + 12, "APPLICATIONS", WHITE);
+    for (uint32_t i = 0; i < 5; i++) {
+        int32_t y = MENU_ROW_Y + (int32_t)i * MENU_ROW_STEP;
+        gui_rect(24, y, 242, MENU_ROW_HEIGHT, LIGHT_GREEN);
+        gui_rect(32, y + 10, 24, 24, INK);
+        gui_rect(34, y + 12, 20, 20, colors[i]);
+        gui_draw_text(68, y + 15, labels[i], DEEP_GREEN);
+    }
+}
+
+static void draw_window(void)
+{
+    gui_rect(window_x + 5, window_y + 5, WINDOW_WIDTH, WINDOW_HEIGHT, INK);
+    gui_rect(window_x, window_y, WINDOW_WIDTH, WINDOW_HEIGHT, CREAM);
+    gui_rect(window_x + 4, window_y + 4, WINDOW_WIDTH - 8, 34, GREEN);
+    gui_draw_text(window_x + 14, window_y + 14, active_window == 1 ? "Lunsole" : "Settings", WHITE);
+    gui_rect(window_x + WINDOW_WIDTH - 34, window_y + 9, 24, 24, GOLD);
+    gui_draw_text(window_x + WINDOW_WIDTH - 28, window_y + 14, "X", INK);
+    if (active_window == 1) {
+        gui_rect(window_x + 12, window_y + 46, WINDOW_WIDTH - 24, WINDOW_HEIGHT - 58, DEEP_GREEN);
+        lunsole_draw(window_x + 22, window_y + 56);
+    }
+}
+
+static void render_rect(struct rectangle rect, uint32_t seconds)
+{
+    struct rectangle window_bounds = { window_x, window_y, window_x + WINDOW_WIDTH + 5, window_y + WINDOW_HEIGHT + 5 };
+    struct rectangle menu_bounds = { MENU_X, MENU_Y, MENU_X + MENU_WIDTH, MENU_Y + MENU_HEIGHT };
+    struct rectangle clock_bounds = { 938, 735, 998, 749 };
+    struct rectangle error_bounds = { 24, 52, 156, 66 };
+    struct rectangle cursor_bounds = { cursor_x - CURSOR_RADIUS, cursor_y - CURSOR_RADIUS, cursor_x + CURSOR_RADIUS + 1, cursor_y + CURSOR_RADIUS + 1 };
+    clip = rect;
+    restore_background(rect);
+    if (active_window && intersects(rect, window_bounds)) draw_window();
+    if (menu_open && intersects(rect, menu_bounds)) draw_menu();
+    if (mouse_failed && intersects(rect, error_bounds)) gui_draw_text(24, 52, "Mouse error", RED);
+    if (app_active && app_layer_ready) draw_app_layer(rect);
+    if (intersects(rect, clock_bounds)) draw_clock(seconds);
+    if (intersects(rect, cursor_bounds)) draw_cursor();
+    present_rect(rect);
+}
+
+void gui_init(void)
+{
+    const volatile struct video_info *info = (const volatile struct video_info *)0x6800;
+    video = (volatile uint8_t *)(uintptr_t)info->address;
+    video_pitch = info->pitch;
+    cursor_x = WIDTH / 2;
+    cursor_y = HEIGHT / 2;
+    window_x = (WIDTH - WINDOW_WIDTH) / 2;
+    window_y = 110;
+    previous_buttons = 0;
+    menu_open = 0;
+    active_window = 0;
+    dragging = 0;
+    mouse_failed = 0;
+    app_active = 0;
+    app_layer_ready = 0;
+    app_has_pixels = 0;
+    app_exit_requested = 0;
+    dirty_count = 0;
+    shown_minute = 0xFFFFFFFFU;
+    clip.left = 0;
+    clip.top = 0;
+    clip.right = WIDTH;
+    clip.bottom = HEIGHT;
+    lunsole_init();
+    draw_wallpaper();
+    copy_pixels(wallpaper, frame, FRAME_PIXELS);
+    invalidate(0, 0, WIDTH, HEIGHT);
+}
+
+void gui_mouse_error(void)
+{
+    mouse_failed = 1;
+    invalidate(24, 52, 132, 14);
+}
+
+void gui_invalidate_console(void)
+{
+    if (active_window == 1) {
+        invalidate(window_x + 12, window_y + 46, WINDOW_WIDTH - 24, WINDOW_HEIGHT - 58);
+    }
+}
+
+static uint8_t inside(int32_t x, int32_t y, int32_t left, int32_t top, int32_t width, int32_t height)
+{
+    return x >= left && x < left + width && y >= top && y < top + height;
+}
+
+static void shutdown(void)
+{
+    outw(0x604, 0x2000);
+    outw(0xB004, 0x2000);
+    __asm__ volatile ("cli");
+    for (;;) __asm__ volatile ("hlt");
+}
+
+static uint8_t same_name_ignore_case(const char *left, const char *right)
+{
+    while (*left != '\0' && *right != '\0') {
+        char a = *left++;
+        char b = *right++;
+        if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z') b = (char)(b - 'A' + 'a');
+        if (a != b) return 0;
+    }
+    return *left == *right;
+}
+
+static const char *menu_program(const char *name)
+{
+    const Directory *root = fs_list("/");
+    if (root == 0) return 0;
+    for (uint32_t i = 0; i < root->file_count; i++) {
+        if (same_name_ignore_case(root->files[i].name, name)) return root->files[i].name;
+    }
+    return 0;
+}
+
+static void menu_error(const char *message)
+{
+    if (active_window) invalidate_window();
+    active_window = 1;
+    lunsole_notify(message);
+    invalidate_window();
+}
+
+static void menu_launch(uint32_t item)
+{
+    const char *name = item == 1 ? "lext.lxe" : "fileman.lxe";
+    const char *program = menu_program(name);
+    int32_t result;
+    uint8_t created = 0;
+    if (program == 0) {
+        menu_error(item == 1 ? "Error: File not found: lext.lxe" : "Error: File not found: fileman.lxe");
+        return;
+    }
+    if (item == 1) {
+        result = fs_create("untitled.txt");
+        if (result == FS_OK) created = 1;
+        else if (result != FS_EXISTS) {
+            menu_error("Error: cannot create untitled.txt");
+            return;
+        }
+        result = program_run_with_argument(program, "untitled.txt");
+        if (result != LXE_OK && created) fs_remove("untitled.txt");
+    } else {
+        result = program_run(program);
+    }
+    if (result != LXE_OK) menu_error("Error: could not run LXE");
+}
+
+void gui_mouse_event(int32_t dx, int32_t dy, uint8_t buttons)
+{
+    uint8_t left = buttons & 1;
+    uint8_t was_left = previous_buttons & 1;
+    int32_t old_x = cursor_x;
+    int32_t old_y = cursor_y;
+    cursor_x += dx;
+    cursor_y += dy;
+    if (cursor_x < 0) cursor_x = 0;
+    if (cursor_x >= WIDTH) cursor_x = WIDTH - 1;
+    if (cursor_y < 0) cursor_y = 0;
+    if (cursor_y >= HEIGHT) cursor_y = HEIGHT - 1;
+    if (cursor_x != old_x || cursor_y != old_y) {
+        invalidate_cursor(old_x, old_y);
+        invalidate_cursor(cursor_x, cursor_y);
+    }
+    if (app_active) {
+        uint8_t next = (uint8_t)((app_mouse_head + 1) & 127);
+        if (next == app_mouse_tail) app_mouse_tail = (uint8_t)((app_mouse_tail + 1) & 127);
+        app_mouse_events[app_mouse_head].x = cursor_x;
+        app_mouse_events[app_mouse_head].y = cursor_y;
+        app_mouse_events[app_mouse_head].buttons = buttons;
+        app_mouse_head = next;
+        if (left && !was_left) {
+            app_exit_requested = 1;
+            app_click_x = cursor_x;
+            app_click_y = cursor_y;
+            app_click_pending = 1;
+        }
+        previous_buttons = buttons;
+        return;
+    }
+
+    if (dragging && left) {
+        int32_t new_x = cursor_x - drag_dx;
+        int32_t new_y = cursor_y - drag_dy;
+        if (new_x < 0) new_x = 0;
+        if (new_x > WIDTH - WINDOW_WIDTH) new_x = WIDTH - WINDOW_WIDTH;
+        if (new_y < 40) new_y = 40;
+        if (new_y > TASKBAR_Y - WINDOW_HEIGHT) new_y = TASKBAR_Y - WINDOW_HEIGHT;
+        if (new_x != window_x || new_y != window_y) {
+            invalidate_window();
+            window_x = new_x;
+            window_y = new_y;
+            invalidate_window();
+        }
+    }
+    if (!left) dragging = 0;
+    if (left && !was_left) {
+        if (inside(cursor_x, cursor_y, 16, 727, 128, 32)) {
+            menu_open ^= 1;
+            invalidate(MENU_X, MENU_Y, MENU_WIDTH, MENU_HEIGHT);
+        } else if (menu_open) {
+            int32_t item = -1;
+            if (cursor_x >= 24 && cursor_x < 266 && cursor_y >= MENU_ROW_Y) {
+                int32_t relative = cursor_y - MENU_ROW_Y;
+                int32_t index = relative / MENU_ROW_STEP;
+                if (index < 5 && relative % MENU_ROW_STEP < MENU_ROW_HEIGHT) item = index;
+            }
+            menu_open = 0;
+            invalidate(MENU_X, MENU_Y, MENU_WIDTH, MENU_HEIGHT);
+            if (item == 0 || item == 3) {
+                if (active_window) invalidate_window();
+                active_window = item == 0 ? 1 : 2;
+                invalidate_window();
+            } else if (item == 1 || item == 2) {
+                previous_buttons = buttons;
+                gui_update(timer_get_ticks(), timer_get_seconds());
+                menu_launch((uint32_t)item);
+                return;
+            } else if (item == 4) {
+                shutdown();
+            }
+        } else if (active_window && inside(cursor_x, cursor_y, window_x + WINDOW_WIDTH - 34, window_y + 9, 24, 24)) {
+            invalidate_window();
+            active_window = 0;
+        } else if (active_window && inside(cursor_x, cursor_y, window_x + 4, window_y + 4, WINDOW_WIDTH - 8, 34)) {
+            dragging = 1;
+            drag_dx = cursor_x - window_x;
+            drag_dy = cursor_y - window_y;
+        }
+    }
+    previous_buttons = buttons;
+}
+
+void gui_key_event(char character)
+{
+    if (active_window == 1 && !menu_open) {
+        uint32_t old_column = lunsole_cursor_column();
+        uint32_t old_row = lunsole_cursor_row();
+        lunsole_input(character);
+        if (character == '\n') {
+            invalidate(window_x + 12, window_y + 46, WINDOW_WIDTH - 24, WINDOW_HEIGHT - 58);
+        } else {
+            uint32_t new_column = lunsole_cursor_column();
+            if (old_column != new_column) {
+                uint32_t left = old_column < new_column ? old_column : new_column;
+                uint32_t right = old_column > new_column ? old_column : new_column;
+                invalidate(window_x + 22 + (int32_t)left * 12, window_y + 56 + (int32_t)old_row * 18,
+                           (int32_t)(right - left + 1) * 12, 18);
+            }
+        }
+    }
+}
+
+void gui_update(uint32_t ticks, uint32_t seconds)
+{
+    uint32_t minute = seconds / 60;
+    (void)ticks;
+    if (minute != shown_minute) {
+        shown_minute = minute;
+        invalidate(938, 735, 60, 14);
+    }
+    while (dirty_count) {
+        struct rectangle rect = dirty_rects[--dirty_count];
+        render_rect(rect, seconds);
+    }
+}
+
+static void app_poll(void)
+{
+    struct mouse_event event;
+    char character;
+    while (mouse_pop_event(&event)) gui_mouse_event(event.dx, event.dy, event.buttons);
+    while (keyboard_pop_char(&character)) {
+        uint8_t next = (uint8_t)((app_key_head + 1) & 63);
+        if (character == '\x1b') app_exit_requested = 1;
+        if (next != app_key_tail) {
+            app_keys[app_key_head] = character;
+            app_key_head = next;
+        }
+    }
+    gui_update(timer_get_ticks(), timer_get_seconds());
+}
+
+int32_t gui_get_mouse_x(void)
+{
+    if (app_active) app_poll();
+    return cursor_x;
+}
+
+int32_t gui_get_mouse_y(void)
+{
+    if (app_active) app_poll();
+    return cursor_y;
+}
+
+void gui_app_present(void)
+{
+    if (app_active) app_poll();
+}
+
+void gui_app_wait_click(void)
+{
+    while (app_active && !app_exit_requested) {
+        app_poll();
+        if (!app_exit_requested) __asm__ volatile ("hlt");
+    }
+}
+
+int32_t gui_app_get_key(void)
+{
+    int32_t result;
+    if (!app_active) return 0;
+    app_poll();
+    if (app_key_tail == app_key_head) return 0;
+    result = (uint8_t)app_keys[app_key_tail];
+    app_key_tail = (uint8_t)((app_key_tail + 1) & 63);
+    return result;
+}
+
+int32_t gui_app_get_click(int32_t *x, int32_t *y)
+{
+    if (!app_active || x == 0 || y == 0) return 0;
+    app_poll();
+    if (!app_click_pending) return 0;
+    *x = app_click_x;
+    *y = app_click_y;
+    app_click_pending = 0;
+    return 1;
+}
+
+void gui_app_idle(void)
+{
+    if (app_active) {
+        app_poll();
+        __asm__ volatile ("hlt");
+    }
+}
+
+void gui_app_suspend(void)
+{
+    saved_layer_ready = app_layer_ready;
+    saved_has_pixels = app_has_pixels;
+    saved_bounds = app_bounds;
+    if (app_layer_ready) copy_pixels((void *)0x01600000, app_layer, FRAME_PIXELS);
+    if (app_has_pixels) invalidate(app_bounds.left, app_bounds.top, app_bounds.right - app_bounds.left, app_bounds.bottom - app_bounds.top);
+}
+
+void gui_app_resume(void)
+{
+    if (saved_layer_ready) copy_pixels(app_layer, (const void *)0x01600000, FRAME_PIXELS);
+    app_active = 1;
+    app_layer_ready = saved_layer_ready;
+    app_has_pixels = saved_has_pixels;
+    app_bounds = saved_bounds;
+    app_exit_requested = 0;
+    app_key_head = 0;
+    app_key_tail = 0;
+    app_click_pending = 0;
+    app_mouse_head = 0;
+    app_mouse_tail = 0;
+    if (app_has_pixels) invalidate(app_bounds.left, app_bounds.top, app_bounds.right - app_bounds.left, app_bounds.bottom - app_bounds.top);
+}
+
+int32_t gui_app_get_mouse_event(int32_t *x, int32_t *y, uint32_t *buttons)
+{
+    struct app_mouse_event event;
+    if (!app_active || x == 0 || y == 0 || buttons == 0) return 0;
+    app_poll();
+    if (app_mouse_head == app_mouse_tail) return 0;
+    event = app_mouse_events[app_mouse_tail];
+    app_mouse_tail = (uint8_t)((app_mouse_tail + 1) & 127);
+    *x = event.x;
+    *y = event.y;
+    *buttons = event.buttons;
+    return 1;
+}
+
+void gui_app_clear(int32_t x, int32_t y, int32_t width, int32_t height)
+{
+    struct rectangle rect;
+    if (!app_active || !app_layer_ready || !app_clip_rectangle(x, y, width, height, &rect)) return;
+    for (int32_t py = rect.top; py < rect.bottom; py++) {
+        uint32_t *row = app_layer + (uint32_t)py * WIDTH;
+        for (int32_t px = rect.left; px < rect.right; px++) row[px] = APP_TRANSPARENT;
+    }
+    invalidate(rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top);
+}
+
+uint32_t gui_app_mouse_buttons(void)
+{
+    return previous_buttons;
+}

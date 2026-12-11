@@ -1,0 +1,39 @@
+#ifndef LUMO_LOADER_H
+#define LUMO_LOADER_H
+
+#include <stdint.h>
+
+#define LXE_LOAD_ADDRESS 0x01000000U
+#define LXE_MAX_CODE_SIZE 65536U
+
+#define LXE_OK 0
+#define LXE_NOT_FOUND (-1)
+#define LXE_BAD_FORMAT (-2)
+#define LXE_BAD_ADDRESS (-3)
+#define LXE_READ_ERROR (-4)
+#define LXE_NESTING_LIMIT (-5)
+
+struct LxeApi {
+    void (*write)(const char *text);
+    void (*gui_rect)(int32_t x, int32_t y, int32_t width, int32_t height, uint32_t color);
+    void (*gui_draw_text)(int32_t x, int32_t y, const char *text, uint32_t color);
+    int32_t (*gui_get_mouse_x)(void);
+    int32_t (*gui_get_mouse_y)(void);
+    void (*gui_present)(void);
+    void (*gui_wait_click)(void);
+    int32_t (*gui_get_key)(void);
+    int32_t (*program_spawn)(const char *name, const char *argument);
+    int32_t (*fs_list_name)(uint32_t index, char *name, uint32_t capacity);
+    int32_t (*fs_read)(const char *name, void *buffer, uint32_t size);
+    int32_t (*fs_write)(const char *name, const void *buffer, uint32_t size);
+    int32_t (*gui_get_click)(int32_t *x, int32_t *y);
+    void (*gui_idle)(void);
+    int32_t (*gui_get_mouse_event)(int32_t *x, int32_t *y, uint32_t *buttons);
+    void (*gui_clear)(int32_t x, int32_t y, int32_t width, int32_t height);
+    uint32_t (*gui_get_mouse_buttons)(void);
+};
+
+int32_t program_run(const char *name);
+int32_t program_run_with_argument(const char *name, const char *argument);
+
+#endif
