@@ -1,4 +1,4 @@
 # LumoOS
 
-<img width="200" height="200" alt="изображение" src="https://github.com/user-attachments/assets/1af5ed7f-e87c-4027-bfd7-15162959a3b0" /> "Lumo OS" это независимая 32-битная операционная система, написанная с нуля на ассемблере (NASM) и C.
+<img width="50" height="50" alt="изображение" src="https://github.com/user-attachments/assets/1af5ed7f-e87c-4027-bfd7-15162959a3b0" /> "Lumo OS" это независимая 32-битная операционная система, написанная с нуля на ассемблере (NASM) и C.
  Проект создан в учебных целях для понимания того, как работают компьютеры на самом низком уровне.
