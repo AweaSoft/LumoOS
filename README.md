@@ -2,6 +2,7 @@
 
 <img width="50" height="50" alt="изображение" src="https://github.com/user-attachments/assets/1af5ed7f-e87c-4027-bfd7-15162959a3b0" /> "Lumo OS" это независимая 32-битная операционная система, написанная с нуля на ассемблере (NASM) и C.
  Проект создан в учебных целях для понимания того, как работают компьютеры на самом низком уровне.
+ Также Проект помогает создавать еще ИИ Агент
 
 <img width="1366" height="768" alt="изображение" src="https://github.com/user-attachments/assets/9cbc878e-af31-4472-b153-edc2226bb316" />
 
