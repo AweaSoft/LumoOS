@@ -3,6 +3,8 @@
 <img width="50" height="50" alt="изображение" src="https://github.com/user-attachments/assets/1af5ed7f-e87c-4027-bfd7-15162959a3b0" /> "Lumo OS" это независимая 32-битная операционная система, написанная с нуля на ассемблере (NASM) и C.
  Проект создан в учебных целях для понимания того, как работают компьютеры на самом низком уровне.
 
+<img width="1366" height="768" alt="изображение" src="https://github.com/user-attachments/assets/b8ee9889-6155-45d8-a349-48f1e5e85e7a" />
+
  Что реализовано?:
  -
  - Network stack: ARP, IPv4, UDP, TCP, DNS, HTTP GET
