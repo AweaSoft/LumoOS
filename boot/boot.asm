@@ -183,7 +183,7 @@ a20_message db 'A20 error', 0
 disk_packet:
     db 0x10
     db 0
-    dw 96
+    dw 120
     dw 0x0000
     dw 0x1000
     dq 1

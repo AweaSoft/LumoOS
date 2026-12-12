@@ -12,7 +12,7 @@
 
 static const struct LxeApi *api;
 static struct AppWindow window;
-static char filename[32];
+static char filename[256];
 static char text[LIMIT + 1];
 static uint32_t length;
 static uint8_t dirty;
@@ -47,7 +47,11 @@ static void draw(void)
     api->gui_rect(x + 4, y + 4, 632, 547, CREAM);
     api->gui_rect(x + 8, y + 8, 624, 38, GREEN);
     api->gui_draw_text(x + 18, y + 20, "Lext -", WHITE);
-    api->gui_draw_text(x + 102, y + 20, filename[0] ? filename : "NO FILE", WHITE);
+    {
+        const char *display = filename;
+        for (uint32_t i = 0; filename[i]; i++) if (filename[i] == '/') display = filename + i + 1;
+        api->gui_draw_text(x + 102, y + 20, filename[0] ? display : "NO FILE", WHITE);
+    }
     api->gui_rect(x + 592, y + 13, 34, 28, GOLD);
     api->gui_draw_text(x + 604, y + 20, "X", INK);
     api->gui_rect(x + 14, y + 58, 612, 378, WHITE);
@@ -80,14 +84,14 @@ void app_main(const struct LxeApi *functions, const char *argument)
     confirm_close = 0;
     message = "READY";
     if (argument != 0) {
-        while (argument[i] && i < 31) {
+        while (i < 255 && argument[i]) {
             filename[i] = argument[i];
             i++;
         }
         filename[i] = '\0';
         if (argument[i]) {
             readonly = 1;
-            message = "FILE NAME TOO LONG";
+            message = "PATH TOO LONG";
         }
     }
     if (filename[0] && !readonly) {

@@ -1,7 +1,9 @@
 #include <stdint.h>
 #include "gui.h"
 #include "font.h"
+#include "window_manager.h"
 #include "wallpaper.h"
+#include "../kernel/system_files.h"
 #include "../apps/lunsole.h"
 #include "../drivers/mouse.h"
 #include "../drivers/keyboard.h"
@@ -48,15 +50,21 @@ static volatile uint8_t *video;
 static uint32_t video_pitch;
 static int32_t cursor_x;
 static int32_t cursor_y;
-static int32_t window_x;
-static int32_t window_y;
+static struct WindowManager native_wm;
+static WmHandle console_window;
+static WmHandle settings_window;
+static WmHandle dragging_window;
 static int32_t drag_dx;
 static int32_t drag_dy;
 static uint8_t previous_buttons;
 static uint8_t menu_open;
-static uint8_t active_window;
 static uint8_t dragging;
 static uint8_t mouse_failed;
+static uint8_t wallpaper_choice;
+static uint32_t custom_wallpaper;
+static uint8_t last_icon;
+static uint8_t icon_click_valid;
+static uint32_t icon_click_tick;
 struct rectangle {
     int32_t left;
     int32_t top;
@@ -169,9 +177,24 @@ static void invalidate_cursor(int32_t x, int32_t y)
     invalidate(x - CURSOR_RADIUS, y - CURSOR_RADIUS, CURSOR_RADIUS * 2 + 1, CURSOR_RADIUS * 2 + 1);
 }
 
-static void invalidate_window(void)
+static void invalidate_window(WmHandle handle)
 {
-    invalidate(window_x, window_y, WINDOW_WIDTH + 5, WINDOW_HEIGHT + 5);
+    const struct WmWindow *window = wm_get(&native_wm, handle);
+    if (window && !window->minimized) invalidate(window->x, window->y, window->width + 5, window->height + 5);
+}
+
+static void invalidate_windows(void)
+{
+    invalidate(0, APP_TOP, WIDTH, HEIGHT - APP_TOP);
+}
+
+static void open_system_window(uint8_t kind)
+{
+    WmHandle *handle = kind == 1 ? &console_window : &settings_window;
+    if (wm_get(&native_wm, *handle)) wm_restore(&native_wm, *handle);
+    else *handle = wm_open(&native_wm, kind == 1 ? 212 : 280, kind == 1 ? 110 : 170,
+                           WINDOW_WIDTH, WINDOW_HEIGHT, kind == 1 ? "Lunsole" : "Settings");
+    invalidate_windows();
 }
 
 static void pixel(int32_t x, int32_t y, uint32_t color)
@@ -265,6 +288,7 @@ void gui_app_begin(void)
     app_mouse_head = 0;
     app_mouse_tail = 0;
     dragging = 0;
+    invalidate(160, 727, 310, 32);
 }
 
 void gui_app_end(void)
@@ -276,6 +300,7 @@ void gui_app_end(void)
     app_layer_ready = 0;
     app_has_pixels = 0;
     app_exit_requested = 0;
+    invalidate(160, 727, 310, 32);
 }
 
 void gui_app_rect(int32_t x, int32_t y, int32_t width, int32_t height, uint32_t color)
@@ -357,13 +382,37 @@ static void draw_lemon(int32_t left, int32_t top, int32_t scale)
 
 static void draw_wallpaper(void)
 {
-    for (int32_t y = 0; y < HEIGHT; y++) {
+    if (wallpaper_choice == 4) gui_rect(0, 0, WIDTH, HEIGHT, custom_wallpaper);
+    else if (wallpaper_choice != 0) {
+        static const uint32_t colors[] = { 0, 0x00122F49U, 0x00090C0AU, 0x0016301EU };
+        gui_rect(0, 0, WIDTH, HEIGHT, colors[wallpaper_choice]);
+        if (wallpaper_choice == 3) {
+            for (int32_t y = 70; y < TASKBAR_Y; y += 100) {
+                for (int32_t x = 100; x < WIDTH; x += 160) {
+                    gui_rect(x, y, 28, 14, GOLD);
+                    gui_rect(x + 5, y - 4, 18, 22, GOLD);
+                    gui_rect(x + 10, y - 8, 8, 4, GREEN);
+                }
+            }
+        }
+    } else for (int32_t y = 0; y < HEIGHT; y++) {
         uint32_t red = 12U + (uint32_t)y * 10U / HEIGHT;
         uint32_t green = 57U + (uint32_t)y * 23U / HEIGHT;
         uint32_t blue = 35U + (uint32_t)y * 13U / HEIGHT;
         gui_rect(0, y, WIDTH, 1, (red << 16) | (green << 8) | blue);
     }
-    draw_lemon(312, 155, 5);
+    if (wallpaper_choice == 0) draw_lemon(312, 155, 5);
+    {
+        static const char *const labels[] = { "FileMan", "Lext", "Mines", "LumTab" };
+        static const char *const marks[] = { "F", "E", "M", "T" };
+        for (uint32_t i = 0; i < 4; i++) {
+            int32_t y = 64 + (int32_t)i * 105;
+            gui_rect(24, y, 48, 48, INK);
+            gui_rect(27, y + 3, 42, 42, GOLD);
+            gui_draw_text(43, y + 17, marks[i], DEEP_GREEN);
+            draw_small_text(24, y + 55, labels[i], WHITE);
+        }
+    }
     gui_rect(0, 0, WIDTH, 40, DEEP_GREEN);
     gui_rect(0, 38, WIDTH, 2, GOLD);
     gui_rect(0, TASKBAR_Y, WIDTH, 50, DEEP_GREEN);
@@ -501,33 +550,60 @@ static void draw_menu(void)
     }
 }
 
-static void draw_window(void)
+static void draw_window(const struct WmWindow *window)
 {
+    int32_t window_x = window->x;
+    int32_t window_y = window->y;
+    uint8_t is_console = window->handle == console_window;
     gui_rect(window_x + 5, window_y + 5, WINDOW_WIDTH, WINDOW_HEIGHT, INK);
     gui_rect(window_x, window_y, WINDOW_WIDTH, WINDOW_HEIGHT, CREAM);
-    gui_rect(window_x + 4, window_y + 4, WINDOW_WIDTH - 8, 34, GREEN);
-    gui_draw_text(window_x + 14, window_y + 14, active_window == 1 ? "Lunsole" : "Settings", WHITE);
+    gui_rect(window_x + 4, window_y + 4, WINDOW_WIDTH - 8, 34, window->handle == native_wm.focused ? GREEN : DEEP_GREEN);
+    gui_draw_text(window_x + 14, window_y + 14, is_console ? "Lunsole" : "Settings", WHITE);
+    gui_rect(window_x + WINDOW_WIDTH - 64, window_y + 9, 24, 24, LIGHT_GREEN);
+    gui_draw_text(window_x + WINDOW_WIDTH - 58, window_y + 14, "_", INK);
     gui_rect(window_x + WINDOW_WIDTH - 34, window_y + 9, 24, 24, GOLD);
     gui_draw_text(window_x + WINDOW_WIDTH - 28, window_y + 14, "X", INK);
-    if (active_window == 1) {
+    if (is_console) {
         gui_rect(window_x + 12, window_y + 46, WINDOW_WIDTH - 24, WINDOW_HEIGHT - 58, DEEP_GREEN);
         lunsole_draw(window_x + 22, window_y + 56);
+    } else {
+        static const char *const names[] = { "DARK GREEN", "BLUE", "BLACK", "LEMON PATTERN" };
+        static const uint32_t colors[] = { 0x000C3923U, 0x00122F49U, 0x00090C0AU, GOLD };
+        gui_draw_text(window_x + 22, window_y + 62, "WALLPAPER", GREEN);
+        for (uint32_t i = 0; i < 4; i++) {
+            int32_t y = window_y + 100 + (int32_t)i * 58;
+            gui_rect(window_x + 22, y, 410, 44, LIGHT_GREEN);
+            gui_rect(window_x + 28, y + 6, 32, 32, colors[i]);
+            gui_draw_text(window_x + 72, y + 15, names[i], INK);
+            if (i == wallpaper_choice) gui_draw_text(window_x + 360, y + 15, "*", GREEN);
+        }
     }
 }
 
 static void render_rect(struct rectangle rect, uint32_t seconds)
 {
-    struct rectangle window_bounds = { window_x, window_y, window_x + WINDOW_WIDTH + 5, window_y + WINDOW_HEIGHT + 5 };
     struct rectangle menu_bounds = { MENU_X, MENU_Y, MENU_X + MENU_WIDTH, MENU_Y + MENU_HEIGHT };
     struct rectangle clock_bounds = { 938, 735, 998, 749 };
     struct rectangle error_bounds = { 24, 52, 156, 66 };
     struct rectangle cursor_bounds = { cursor_x - CURSOR_RADIUS, cursor_y - CURSOR_RADIUS, cursor_x + CURSOR_RADIUS + 1, cursor_y + CURSOR_RADIUS + 1 };
     clip = rect;
     restore_background(rect);
-    if (active_window && intersects(rect, window_bounds)) draw_window();
+    for (uint32_t z = 0; z < native_wm.count; z++) {
+        const struct WmWindow *window = wm_at_z(&native_wm, z);
+        struct rectangle bounds = { window->x, window->y, window->x + window->width + 5, window->y + window->height + 5 };
+        if (!window->minimized && intersects(rect, bounds)) draw_window(window);
+    }
     if (menu_open && intersects(rect, menu_bounds)) draw_menu();
     if (mouse_failed && intersects(rect, error_bounds)) gui_draw_text(24, 52, "Mouse error", RED);
     if (app_active && app_layer_ready) draw_app_layer(rect);
+    for (uint32_t i = 0; i < 2; i++) {
+        WmHandle handle = i ? settings_window : console_window;
+        const struct WmWindow *window = wm_get(&native_wm, handle);
+        int32_t x = 160 + (int32_t)i * 160;
+        if (!window || app_active) continue;
+        gui_rect(x, 727, 150, 32, window->handle == native_wm.focused && !window->minimized ? GOLD : GREEN);
+        gui_draw_text(x + 8, 736, i ? "Settings" : "Lunsole", window->handle == native_wm.focused && !window->minimized ? INK : WHITE);
+    }
     if (intersects(rect, clock_bounds)) draw_clock(seconds);
     if (intersects(rect, cursor_bounds)) draw_cursor();
     present_rect(rect);
@@ -540,13 +616,16 @@ void gui_init(void)
     video_pitch = info->pitch;
     cursor_x = WIDTH / 2;
     cursor_y = HEIGHT / 2;
-    window_x = (WIDTH - WINDOW_WIDTH) / 2;
-    window_y = 110;
+    wm_init(&native_wm);
+    console_window = WM_NONE;
+    settings_window = WM_NONE;
+    dragging_window = WM_NONE;
     previous_buttons = 0;
     menu_open = 0;
-    active_window = 0;
     dragging = 0;
     mouse_failed = 0;
+    wallpaper_choice = system_wallpaper(&custom_wallpaper) ? 4 : 0;
+    icon_click_valid = 0;
     app_active = 0;
     app_layer_ready = 0;
     app_has_pixels = 0;
@@ -571,9 +650,8 @@ void gui_mouse_error(void)
 
 void gui_invalidate_console(void)
 {
-    if (active_window == 1) {
-        invalidate(window_x + 12, window_y + 46, WINDOW_WIDTH - 24, WINDOW_HEIGHT - 58);
-    }
+    const struct WmWindow *window = wm_get(&native_wm, console_window);
+    if (window && !window->minimized) invalidate(window->x + 12, window->y + 46, WINDOW_WIDTH - 24, WINDOW_HEIGHT - 58);
 }
 
 static uint8_t inside(int32_t x, int32_t y, int32_t left, int32_t top, int32_t width, int32_t height)
@@ -603,44 +681,93 @@ static uint8_t same_name_ignore_case(const char *left, const char *right)
 
 static const char *menu_program(const char *name)
 {
+    static char path[FS_PATH_MAX + 1];
     const Directory *root = fs_list("/");
-    if (root == 0) return 0;
+    if (root) for (uint32_t i = 0; i < root->file_count; i++) {
+        if (!root->files[i].is_directory && same_name_ignore_case(root->files[i].name, name)) return root->files[i].name;
+    }
+    root = fs_list("/Programs");
+    if (!root) return 0;
     for (uint32_t i = 0; i < root->file_count; i++) {
-        if (same_name_ignore_case(root->files[i].name, name)) return root->files[i].name;
+        if (!root->files[i].is_directory && same_name_ignore_case(root->files[i].name, name)) {
+            uint32_t j = 0;
+            const char prefix[] = "/Programs/";
+            while (prefix[j]) { path[j] = prefix[j]; j++; }
+            for (uint32_t k = 0; (path[j++] = root->files[i].name[k++]) != 0;) {}
+            return path;
+        }
     }
     return 0;
 }
 
 static void menu_error(const char *message)
 {
-    if (active_window) invalidate_window();
-    active_window = 1;
+    open_system_window(1);
     lunsole_notify(message);
-    invalidate_window();
+    invalidate_window(console_window);
 }
 
 static void menu_launch(uint32_t item)
 {
-    const char *name = item == 1 ? "lext.lxe" : "fileman.lxe";
-    const char *program = menu_program(name);
+    const char *program;
     int32_t result;
     uint8_t created = 0;
-    if (program == 0) {
-        menu_error(item == 1 ? "Error: File not found: lext.lxe" : "Error: File not found: fileman.lxe");
+    if (item == 2) {
+        if (program_run_builtin_fileman() != LXE_OK) menu_error("Error: cannot start FileMan");
         return;
     }
-    if (item == 1) {
+    program = menu_program("lext.lxe");
+    if (!program) {
+        menu_error("Error: File not found: lext.lxe");
+        return;
+    }
+    result = fs_create("untitled.txt");
+    if (result == FS_OK) created = 1;
+    else if (result != FS_EXISTS) {
+        menu_error("Error: cannot create untitled.txt");
+        return;
+    }
+    result = program_run_with_argument(program, "untitled.txt");
+    if (result != LXE_OK && created) fs_remove("untitled.txt");
+    if (result != LXE_OK) menu_error("Error: could not run LXE");
+}
+
+static void select_wallpaper(uint8_t choice)
+{
+    struct rectangle previous_clip = clip;
+    wallpaper_choice = choice;
+    clip.left = 0;
+    clip.top = 0;
+    clip.right = WIDTH;
+    clip.bottom = HEIGHT;
+    draw_wallpaper();
+    copy_pixels(wallpaper, frame, FRAME_PIXELS);
+    clip = previous_clip;
+    invalidate(0, 0, WIDTH, HEIGHT);
+}
+
+static void desktop_launch(uint32_t icon)
+{
+    static const char *const names[] = { "fileman.lxe", "lext.lxe", "mines.lxe", "lumtab.lxe" };
+    const char *program;
+    int32_t result;
+    if (icon == 0) {
+        if (program_run_builtin_fileman() != LXE_OK) menu_error("Error: cannot start FileMan");
+        return;
+    }
+    program = menu_program(names[icon]);
+    if (!program) {
+        menu_error("Error: load the LXE from floppy first");
+        return;
+    }
+    if (icon == 1) {
         result = fs_create("untitled.txt");
-        if (result == FS_OK) created = 1;
-        else if (result != FS_EXISTS) {
+        if (result != FS_OK && result != FS_EXISTS) {
             menu_error("Error: cannot create untitled.txt");
             return;
         }
         result = program_run_with_argument(program, "untitled.txt");
-        if (result != LXE_OK && created) fs_remove("untitled.txt");
-    } else {
-        result = program_run(program);
-    }
+    } else result = program_run(program);
     if (result != LXE_OK) menu_error("Error: could not run LXE");
 }
 
@@ -678,20 +805,22 @@ void gui_mouse_event(int32_t dx, int32_t dy, uint8_t buttons)
     }
 
     if (dragging && left) {
-        int32_t new_x = cursor_x - drag_dx;
-        int32_t new_y = cursor_y - drag_dy;
-        if (new_x < 0) new_x = 0;
-        if (new_x > WIDTH - WINDOW_WIDTH) new_x = WIDTH - WINDOW_WIDTH;
-        if (new_y < 40) new_y = 40;
-        if (new_y > TASKBAR_Y - WINDOW_HEIGHT) new_y = TASKBAR_Y - WINDOW_HEIGHT;
-        if (new_x != window_x || new_y != window_y) {
-            invalidate_window();
-            window_x = new_x;
-            window_y = new_y;
-            invalidate_window();
+        const struct WmWindow *window = wm_get(&native_wm, dragging_window);
+        if (window && !window->minimized) {
+            int32_t new_x = cursor_x - drag_dx;
+            int32_t new_y = cursor_y - drag_dy;
+            if (new_x < 0) new_x = 0;
+            if (new_x > WIDTH - WINDOW_WIDTH) new_x = WIDTH - WINDOW_WIDTH;
+            if (new_y < APP_TOP) new_y = APP_TOP;
+            if (new_y > TASKBAR_Y - WINDOW_HEIGHT) new_y = TASKBAR_Y - WINDOW_HEIGHT;
+            if (new_x != window->x || new_y != window->y) {
+                invalidate_window(dragging_window);
+                wm_move(&native_wm, dragging_window, new_x, new_y);
+                invalidate_window(dragging_window);
+            }
         }
     }
-    if (!left) dragging = 0;
+    if (!left) { dragging = 0; dragging_window = WM_NONE; }
     if (left && !was_left) {
         if (inside(cursor_x, cursor_y, 16, 727, 128, 32)) {
             menu_open ^= 1;
@@ -706,24 +835,66 @@ void gui_mouse_event(int32_t dx, int32_t dy, uint8_t buttons)
             menu_open = 0;
             invalidate(MENU_X, MENU_Y, MENU_WIDTH, MENU_HEIGHT);
             if (item == 0 || item == 3) {
-                if (active_window) invalidate_window();
-                active_window = item == 0 ? 1 : 2;
-                invalidate_window();
+                open_system_window(item == 0 ? 1 : 2);
             } else if (item == 1 || item == 2) {
                 previous_buttons = buttons;
                 gui_update(timer_get_ticks(), timer_get_seconds());
                 menu_launch((uint32_t)item);
                 return;
-            } else if (item == 4) {
-                shutdown();
+            } else if (item == 4) shutdown();
+        } else if (inside(cursor_x, cursor_y, 160, 727, 310, 32)) {
+            uint32_t index = (uint32_t)(cursor_x - 160) / 160;
+            WmHandle handle = index == 0 ? console_window : settings_window;
+            if (wm_get(&native_wm, handle)) {
+                wm_restore(&native_wm, handle);
+                invalidate_windows();
             }
-        } else if (active_window && inside(cursor_x, cursor_y, window_x + WINDOW_WIDTH - 34, window_y + 9, 24, 24)) {
-            invalidate_window();
-            active_window = 0;
-        } else if (active_window && inside(cursor_x, cursor_y, window_x + 4, window_y + 4, WINDOW_WIDTH - 8, 34)) {
-            dragging = 1;
-            drag_dx = cursor_x - window_x;
-            drag_dy = cursor_y - window_y;
+        } else {
+            WmHandle hit = wm_hit_test(&native_wm, cursor_x, cursor_y);
+            const struct WmWindow *window = wm_get(&native_wm, hit);
+            if (window) {
+                int32_t wx = window->x;
+                int32_t wy = window->y;
+                wm_focus(&native_wm, hit);
+                invalidate_windows();
+                if (inside(cursor_x, cursor_y, wx + WINDOW_WIDTH - 34, wy + 9, 24, 24)) {
+                    wm_close(&native_wm, hit);
+                    if (hit == console_window) console_window = WM_NONE;
+                    if (hit == settings_window) settings_window = WM_NONE;
+                    invalidate_windows();
+                } else if (inside(cursor_x, cursor_y, wx + WINDOW_WIDTH - 64, wy + 9, 24, 24)) {
+                    wm_minimize(&native_wm, hit);
+                    invalidate_windows();
+                } else if (inside(cursor_x, cursor_y, wx + 4, wy + 4, WINDOW_WIDTH - 8, 34)) {
+                    dragging = 1;
+                    dragging_window = hit;
+                    drag_dx = cursor_x - wx;
+                    drag_dy = cursor_y - wy;
+                } else if (hit == settings_window && inside(cursor_x, cursor_y, wx + 22, wy + 100, 410, 218)) {
+                    int32_t relative = cursor_y - (wy + 100);
+                    if (relative % 58 < 44) select_wallpaper((uint8_t)(relative / 58));
+                }
+            } else {
+                uint8_t found = 0;
+                for (uint32_t i = 0; i < 4; i++) {
+                    if (inside(cursor_x, cursor_y, 20, 64 + (int32_t)i * 105, 70, 70)) {
+                        uint32_t now = timer_get_ticks();
+                        found = 1;
+                        if (icon_click_valid && last_icon == i && (uint32_t)(now - icon_click_tick) <= 50U) {
+                            icon_click_valid = 0;
+                            previous_buttons = buttons;
+                            gui_update(now, timer_get_seconds());
+                            desktop_launch(i);
+                            return;
+                        }
+                        last_icon = (uint8_t)i;
+                        icon_click_tick = now;
+                        icon_click_valid = 1;
+                        break;
+                    }
+                }
+                if (!found) icon_click_valid = 0;
+            }
         }
     }
     previous_buttons = buttons;
@@ -731,18 +902,19 @@ void gui_mouse_event(int32_t dx, int32_t dy, uint8_t buttons)
 
 void gui_key_event(char character)
 {
-    if (active_window == 1 && !menu_open) {
+    const struct WmWindow *window = wm_get(&native_wm, console_window);
+    if (window && !window->minimized && native_wm.focused == console_window && !menu_open) {
         uint32_t old_column = lunsole_cursor_column();
         uint32_t old_row = lunsole_cursor_row();
         lunsole_input(character);
         if (character == '\n') {
-            invalidate(window_x + 12, window_y + 46, WINDOW_WIDTH - 24, WINDOW_HEIGHT - 58);
+            invalidate(window->x + 12, window->y + 46, WINDOW_WIDTH - 24, WINDOW_HEIGHT - 58);
         } else {
             uint32_t new_column = lunsole_cursor_column();
             if (old_column != new_column) {
                 uint32_t left = old_column < new_column ? old_column : new_column;
                 uint32_t right = old_column > new_column ? old_column : new_column;
-                invalidate(window_x + 22 + (int32_t)left * 12, window_y + 56 + (int32_t)old_row * 18,
+                invalidate(window->x + 22 + (int32_t)left * 12, window->y + 56 + (int32_t)old_row * 18,
                            (int32_t)(right - left + 1) * 12, 18);
             }
         }

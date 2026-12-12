@@ -58,7 +58,13 @@ SECTIONS
         . += 0x300000;
     } :data
 
-    ASSERT(__kernel_file_end <= 0x1C000, "Kernel file exceeds 96 loaded sectors")
+    .snapshot 0x01A00000 (NOLOAD) :
+    {
+        *(.snapshot)
+    } :data
+
+    ASSERT(SIZEOF(.snapshot) <= 0x110000, "Snapshot buffer too large")
+    ASSERT(__kernel_file_end <= 0x1F000, "Kernel file exceeds 120 loaded sectors")
     ASSERT(SIZEOF(.dma_buffer) <= 0x10000, "DMA buffer exceeds reserved region")
     ASSERT(SIZEOF(.floppy_buffer) <= 0x100000, "Floppy buffer exceeds reserved memory")
     ASSERT(SIZEOF(.fs_pool) <= 0x100000, "File pool exceeds reserved memory")

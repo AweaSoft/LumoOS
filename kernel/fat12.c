@@ -184,7 +184,7 @@ static int32_t load_contents(const struct FatVolume *volume, uint16_t cluster, u
     return FLOPPY_OK;
 }
 
-int32_t fat12_import(const char *name)
+static int32_t import_to(const char *name, const char *target, uint8_t overwrite)
 {
     struct FatVolume volume;
     uint8_t short_name[11];
@@ -192,20 +192,30 @@ int32_t fat12_import(const char *name)
     uint32_t size;
     uint8_t created = 0;
     int32_t result = fat_name(name, short_name);
-
     if (result != FLOPPY_OK) return result;
+    if (!target) return FS_INVALID;
     result = read_volume(&volume);
     if (result == FLOPPY_OK) result = find_entry(&volume, short_name, &cluster, &size);
     if (result == FLOPPY_OK && size > FS_POOL_SIZE) result = FLOPPY_TOO_LARGE;
     if (result == FLOPPY_OK) result = load_contents(&volume, cluster, size);
     floppy_stop();
     if (result != FLOPPY_OK) return result;
-    result = fs_create(name);
+    result = fs_create(target);
     if (result == FS_OK) created = 1;
-    else if (result != FS_EXISTS) return result;
-    result = fs_write(name, file_buffer, size);
-    if (result != FS_OK && created) fs_remove(name);
+    else if (result != FS_EXISTS || !overwrite) return result;
+    result = fs_write(target, file_buffer, size);
+    if (result != FS_OK && created) fs_remove(target);
     return result;
+}
+
+int32_t fat12_import(const char *name)
+{
+    return import_to(name, name, 1);
+}
+
+int32_t fat12_import_as(const char *name, const char *target)
+{
+    return import_to(name, target, 0);
 }
 
 int32_t fat12_list(int32_t (*visit)(const char *name))

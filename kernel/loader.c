@@ -6,6 +6,7 @@
 #include "../drivers/timer.h"
 
 extern void lxe_call(uint32_t address, const struct LxeApi *api, const char *argument);
+extern void fileman_builtin_main(const struct LxeApi *api, const char *argument);
 
 static uint32_t program_depth;
 static int32_t program_spawn(const char *name, const char *argument);
@@ -22,6 +23,23 @@ static int32_t list_name(uint32_t index, char *name, uint32_t capacity)
         i++;
     }
     name[i] = '\0';
+    return (int32_t)i;
+}
+
+static int32_t list_entry(const char *path, uint32_t index, char *name, uint32_t capacity, uint32_t *is_directory)
+{
+    const Directory *directory = fs_list(path);
+    uint32_t i = 0;
+    if (!directory) return FS_NOT_FOUND;
+    if (!name || !capacity || !is_directory) return FS_INVALID;
+    if (index >= directory->file_count) return FS_NOT_FOUND;
+    while (directory->files[index].name[i]) {
+        if (i + 1 >= capacity) return FS_INVALID;
+        name[i] = directory->files[index].name[i];
+        i++;
+    }
+    name[i] = 0;
+    *is_directory = directory->files[index].is_directory;
     return (int32_t)i;
 }
 
@@ -44,7 +62,15 @@ static const struct LxeApi program_api = {
     gui_app_clear,
     gui_app_mouse_buttons,
     net_http_get_into,
-    timer_get_ticks
+    timer_get_ticks,
+    fs_create,
+    fs_remove,
+    fs_mkdir,
+    list_entry,
+    fs_rmdir,
+    fs_move,
+    fs_copy,
+    lunsole_run_script
 };
 
 static uint32_t read_u32(const uint8_t *bytes)
@@ -104,7 +130,7 @@ static int32_t copy_name(char *destination, const char *source)
         return 0;
     }
     while (source[i] != '\0') {
-        if (i >= FS_NAME_MAX) return -1;
+        if (i >= FS_PATH_MAX) return -1;
         destination[i] = source[i];
         i++;
     }
@@ -114,8 +140,8 @@ static int32_t copy_name(char *destination, const char *source)
 
 static int32_t program_spawn(const char *name, const char *argument)
 {
-    char name_copy[FS_NAME_MAX + 1];
-    char argument_copy[FS_NAME_MAX + 1];
+    char name_copy[FS_PATH_MAX + 1];
+    char argument_copy[FS_PATH_MAX + 1];
     uint8_t *code = (uint8_t *)(uintptr_t)LXE_LOAD_ADDRESS;
     uint8_t *saved = (uint8_t *)0x01500000;
     int32_t result;
@@ -129,6 +155,18 @@ static int32_t program_spawn(const char *name, const char *argument)
     for (uint32_t i = 0; i < LXE_MAX_CODE_SIZE; i++) code[i] = saved[i];
     gui_app_resume();
     return result;
+}
+
+int32_t program_run_builtin_fileman(void)
+{
+    if (program_depth != 0) return LXE_NESTING_LIMIT;
+    program_depth = 1;
+    gui_invalidate_console();
+    gui_app_begin();
+    fileman_builtin_main(&program_api, 0);
+    gui_app_end();
+    program_depth = 0;
+    return LXE_OK;
 }
 
 int32_t program_run_with_argument(const char *name, const char *argument)

@@ -1,3 +1,13 @@
+> Lunsole и Settings теперь имеют отдельные окна; текущие возможности и ограничения описаны в `SYSTEM_WINDOWS.md`.
+
+> Операции FileMan с файлами и актуальная сборка описаны в `FILE_OPERATIONS.md`.
+
+> FileMan теперь встроен в ядро; запуск и технические детали описаны в `SYSTEM_FILEMAN.md`.
+
+> Текущий механизм сохранения файлов описан в `PERSISTENT_STORAGE.md`; снимок создаётся командой `savefs` и не сохраняется автоматически.
+
+> Примечание: актуальные изменения RAM FS и FileMan описаны в `FOLDERS.md`; детали прежних версий ниже приведены для истории.
+
 # Учебный сетевой стек LumoOS
 
 ## Возможности
@@ -13,7 +23,7 @@ chmod +x run.sh
 ./run.sh
 ```
 
-Если в проекте уже есть `dump.pcap`, переместите или переименуйте его до запуска. Скрипт не перезаписывает этот файл и существующие образы дискет; по умолчанию подключает `lumo-floppy-games.img`. После запуска откройте Lunsole и введите, например:
+Если в проекте уже есть `dump.pcap`, переместите или переименуйте его до запуска. Скрипт не перезаписывает этот файл и существующие образы дискет; по умолчанию подключает `lumo-floppy-fileops.img`. После запуска откройте Lunsole и введите, например:
 
 ```text
 http_get example.com
@@ -84,12 +94,12 @@ http_get 10.0.2.2:18888
 - Цикл `for tool ...; do` проверяет NASM, кросс-инструменты, Python и QEMU через `command -v`; при отсутствии `printf` пишет ошибку в stderr, `exit 1` прерывает запуск. `done` завершает цикл.
 - Проверка `if [ -e dump.pcap ] || [ -L dump.pcap ]` запрещает перезапись существующего файла или ссылки; `printf`, `exit`, `fi` сообщают об ошибке и закрывают блок.
 - `nasm -f bin boot/boot.asm -o boot.bin` собирает загрузочный сектор. Три команды `nasm -f elf32` собирают вход ядра, обработчики прерываний и вход загрузчика приложений в отдельные объекты. Две команды `nasm -f bin` создают `hello.lxe` и `window.lxe`.
-- Цикл `for app in fileman lext libo minesweeper` компилирует четыре приложения: NASM создаёт объект входа, GCC с `-std=c11 -m32 -ffreestanding -fno-pie -fno-stack-protector -fno-asynchronous-unwind-tables -fno-builtin -Wall -Wextra -O2` создаёт C-объект; `ld -m elf_i386 -T apps/app.ld` компонует по скрипту приложения; `objcopy -O binary` извлекает LXE. `done` заканчивает цикл.
+- Цикл `for app in fileman lext libo minesweeper lumtab` компилирует пять приложений: NASM создаёт объект входа, GCC с `-std=c11 -m32 -ffreestanding -fno-pie -fno-stack-protector -fno-asynchronous-unwind-tables -fno-builtin -Wall -Wextra -O2` создаёт C-объект; `ld -m elf_i386 -T apps/app.ld` компонует по скрипту приложения; `objcopy -O binary` извлекает LXE. `done` заканчивает цикл.
 - Следующий `for file ...` перечисляет C-файлы ядра, драйверов, сети, графики и Lunsole. `object="$(basename "${file%.c}").o"` заменяет суффикс `.c` на `.o` и удаляет путь. GCC компилирует 32-битный freestanding код без PIE, stack protector и unwind tables, с предупреждениями и оптимизацией `-O2`. Сетевой объект — `net.o`.
 - `i686-elf-ld -m elf_i386 -T kernel/linker.ld ... net.o ...` компонует все объекты в `kernel.elf`; `i686-elf-objcopy -O binary kernel.elf kernel.bin` создаёт плоский образ. Нет Makefile: используется этот shell-скрипт.
-- `if [ "$(wc -c < kernel.bin)" -gt 49152 ]` ограничивает ядро 96 секторами; `printf`, `exit`, `fi` останавливают слишком большую сборку. В проверенной сборке со splash-экраном ядро занимало 48090 байт, запас — 1062 байта; размер зависит от компилятора.
-- `if [ ! -e lumo-floppy-games.img ]` и `python3 apps/mkfloppy.py ...` создают FAT12-дискету только при отсутствии файла; `fi` закрывает условие. Существующий диск сохраняется.
-- `dd if=/dev/zero of=lumo.img bs=512 count=97` выделяет 97 секторов; `dd if=boot.bin ... count=1 conv=notrunc` записывает первый сектор; `dd if=kernel.bin ... seek=1 conv=notrunc` записывает ядро с сектора 1. `2>/dev/null` скрывает статистику `dd`. Файл `lumo.img` при сборке перезаписывается.
+- `if [ "$(wc -c < kernel.bin)" -gt 61440 ]` ограничивает ядро 120 секторами; `printf`, `exit`, `fi` останавливают слишком большую сборку. В проверенной промежуточной сборке рабочего стола ядро занимало 49338 байт; размер зависит от компилятора.
+- `if [ ! -e lumo-floppy-fileops.img ]` и `python3 apps/mkfloppy.py ...` создают FAT12-дискету только при отсутствии файла; `fi` закрывает условие. Существующий диск сохраняется.
+- `dd if=/dev/zero of=lumo.img bs=512 count=121` выделяет 121 сектор; `dd if=boot.bin ... count=1 conv=notrunc` записывает первый сектор; `dd if=kernel.bin ... seek=1 conv=notrunc` записывает ядро с сектора 1. `2>/dev/null` скрывает статистику `dd`. Файл `lumo.img` при сборке перезаписывается.
 - `exec qemu-system-i386 ...` заменяет shell на QEMU. `-m 64M`, `-vga std`, `-rtc base=localtime`, `-boot order=c` задают память, VGA, часы и загрузку; два `-drive` подключают IDE-образ и дискету; `-netdev user,id=net0` создаёт user network; `-device e1000,netdev=net0,romfile=` подключает E1000 без option ROM; `-object filter-dump,...,file=dump.pcap` пишет перехват. Все эти аргументы входят в одну команду.
 
 ## Проверка

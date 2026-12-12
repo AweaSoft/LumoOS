@@ -34,8 +34,17 @@ struct LxeApi {
     uint32_t (*gui_get_mouse_buttons)(void);
     int32_t (*http_get)(const char *url, struct NetHttpResult *result, uint8_t *body, uint32_t capacity);
     uint32_t (*get_ticks)(void);
+    int32_t (*fs_create)(const char *name);
+    int32_t (*fs_remove)(const char *name);
+    int32_t (*fs_mkdir)(const char *path);
+    int32_t (*fs_list_entry)(const char *path, uint32_t index, char *name, uint32_t capacity, uint32_t *is_directory);
+    int32_t (*fs_rmdir)(const char *path);
+    int32_t (*fs_move)(const char *source, const char *target);
+    int32_t (*fs_copy)(const char *source, const char *target);
+    int32_t (*run_script)(const char *path);
 };
 
+int32_t program_run_builtin_fileman(void);
 int32_t program_run(const char *name);
 int32_t program_run_with_argument(const char *name, const char *argument);
 

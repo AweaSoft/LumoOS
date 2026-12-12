@@ -1,5 +1,8 @@
 #include "interrupts.h"
 #include "fs.h"
+#include "system_files.h"
+#include "snapshot.h"
+#include "../apps/lunsole.h"
 #include "../drivers/timer.h"
 #include "../drivers/mouse.h"
 #include "../drivers/keyboard.h"
@@ -24,6 +27,8 @@ void main(void)
     char character;
     uint32_t splash_start;
     uint8_t mouse_ready;
+    int32_t snapshot_result;
+    int32_t defaults_result;
 
     gui_splash_begin();
     interrupts_init();
@@ -40,10 +45,18 @@ void main(void)
     splash_wait(splash_start, 500);
 
     fs_init();
+    snapshot_result = snapshot_startup();
+    defaults_result = system_files_init(snapshot_result);
     gui_splash_progress(2);
     splash_wait(splash_start, 750);
 
     gui_init();
+    if (snapshot_result == 0) lunsole_notify("RAM disk restored from data image");
+    else if (snapshot_result == 1) lunsole_notify("New data image: use savefs to save");
+    else if (snapshot_result == 2) lunsole_notify("Restored backup: check data image");
+    else if (snapshot_result == -2) lunsole_notify("Data image corrupt: savefs disabled");
+    else lunsole_notify("Data image unavailable: savefs disabled");
+    if (defaults_result < 0) lunsole_notify("Some defaults missing; check floppy");
     if (!mouse_ready) gui_mouse_error();
     gui_splash_progress(3);
     splash_wait(splash_start, 1000);

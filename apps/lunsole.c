@@ -3,6 +3,7 @@
 #include "../gui/gui.h"
 #include "../drivers/timer.h"
 #include "../kernel/fs.h"
+#include "../kernel/snapshot.h"
 #include "../kernel/loader.h"
 #include "../kernel/fat12.h"
 #include "../drivers/floppy.h"
@@ -121,14 +122,18 @@ static void print_fs_error(int32_t error)
     else if (error == FS_EXISTS) print_text("Error: file already exists\n");
     else if (error == FS_NO_SPACE) print_text("Error: RAM disk is full\n");
     else if (error == FS_TOO_MANY_FILES) print_text("Error: file limit reached\n");
+    else if (error == FS_NOT_EMPTY) print_text("Error: directory is not empty\n");
+    else if (error == FS_IS_DIR) print_text("Error: path is a directory\n");
+    else if (error == FS_NOT_DIR) print_text("Error: not a directory\n");
+    else if (error == FS_BAD_MOVE) print_text("Error: invalid move\n");
     else print_text("Error: invalid name or argument\n");
 }
 
-static void list_files(void)
+static void list_files(const char *path)
 {
-    const Directory *directory = fs_list("/");
+    const Directory *directory = fs_list(path);
     if (directory == 0) {
-        print_text("Error: root directory missing\n");
+        print_text("Error: directory not found\n");
         return;
     }
     if (directory->file_count == 0) {
@@ -136,6 +141,7 @@ static void list_files(void)
         return;
     }
     for (uint32_t i = 0; i < directory->file_count; i++) {
+        if (directory->files[i].is_directory) print_text("[DIR] ");
         print_text(directory->files[i].name);
         new_line();
     }
@@ -476,23 +482,374 @@ static void http_command(char *argument)
     new_line();
 }
 
+#define HISTORY_SIZE 10
+#define DOWNLOAD_LIMIT 65536U
+
+static char history_entries[HISTORY_SIZE][INPUT_MAX + 1];
+static uint32_t history_count;
+static uint8_t view_data[FS_POOL_SIZE];
+static uint32_t page_lines;
+static uint8_t page_cancelled;
+
+static void history_add(const char *text)
+{
+    if (!text[0]) return;
+    if (history_count == HISTORY_SIZE) {
+        for (uint32_t i = 1; i < HISTORY_SIZE; i++)
+            for (uint32_t j = 0; j <= INPUT_MAX; j++) history_entries[i - 1][j] = history_entries[i][j];
+        history_count--;
+    }
+    for (uint32_t i = 0; i <= INPUT_MAX; i++) {
+        history_entries[history_count][i] = text[i];
+        if (!text[i]) break;
+    }
+    history_count++;
+}
+
+static void show_history(void)
+{
+    for (uint32_t i = 0; i < history_count; i++) {
+        print_number(i + 1);
+        print_text("  ");
+        print_text(history_entries[i]);
+        new_line();
+    }
+}
+
+static int two_arguments(char *text, char **first, char **second)
+{
+    while (*text == ' ') text++;
+    if (!*text) return 0;
+    *first = text;
+    while (*text && *text != ' ') text++;
+    if (!*text) return 0;
+    *text++ = 0;
+    *second = single_argument(text);
+    return *second != 0;
+}
+
+static void page_begin(void)
+{
+    page_lines = 0;
+    page_cancelled = 0;
+}
+
+static void page_char(char ch)
+{
+    if (page_cancelled) return;
+    if (page_lines >= 12) {
+        char key;
+        print_text("-- More: key / Esc --");
+        gui_invalidate_console();
+        gui_update(timer_get_ticks(), timer_get_seconds());
+        while (!keyboard_pop_char(&key)) __asm__ volatile ("hlt");
+        new_line();
+        page_lines = 0;
+        if (key == 27) { page_cancelled = 1; return; }
+    }
+    if (ch == '\n' || cursor_column == COLUMNS) page_lines++;
+    print_char(ch);
+}
+
+static void page_text(const char *text)
+{
+    while (*text && !page_cancelled) page_char(*text++);
+}
+
+static void tree_command(const char *source)
+{
+    char path[FS_PATH_MAX + 1];
+    uint32_t indexes[FS_MAX_FILES + 1] = {0};
+    uint32_t lengths[FS_MAX_FILES + 1];
+    uint32_t depth = 0, length = 0;
+    const Directory *dir;
+    while (source[length] && length < FS_PATH_MAX) { path[length] = source[length]; length++; }
+    path[length] = 0;
+    if (source[length] || !length || !fs_list(path)) { print_text("Error: directory not found\n"); return; }
+    lengths[0] = length;
+    page_begin();
+    page_text(path);
+    page_char('\n');
+    while (!page_cancelled) {
+        const File *entry;
+        uint32_t i;
+        dir = fs_list(path);
+        if (!dir) { print_text("Error: directory changed\n"); return; }
+        if (indexes[depth] >= dir->file_count) {
+            if (!depth) break;
+            depth--;
+            path[lengths[depth]] = 0;
+            continue;
+        }
+        entry = &dir->files[indexes[depth]++];
+        for (i = 0; i <= depth; i++) page_text("  ");
+        page_text(entry->name);
+        if (entry->is_directory) page_char('/');
+        page_char('\n');
+        if (!entry->is_directory || page_cancelled) continue;
+        length = lengths[depth];
+        if (length > 1 && path[length - 1] != '/') path[length++] = '/';
+        for (i = 0; entry->name[i] && length < FS_PATH_MAX; i++) path[length++] = entry->name[i];
+        if (entry->name[i] || depth == FS_MAX_FILES) { print_text("Error: tree limit\n"); return; }
+        path[length] = 0;
+        depth++;
+        lengths[depth] = length;
+        indexes[depth] = 0;
+    }
+}
+
+static void page_range(uint32_t start, uint32_t end)
+{
+    for (uint32_t i = start; i < end && !page_cancelled; i++) {
+        uint8_t ch = view_data[i];
+        if (ch == '\r') continue;
+        page_char(ch == '\n' || (ch >= 32 && ch <= 126) ? (char)ch : '?');
+    }
+    if (end > start && view_data[end - 1] != '\n') page_char('\n');
+}
+
+static void text_view(const char *name, uint8_t mode, const char *needle)
+{
+    int32_t result = fs_read(name, view_data, sizeof(view_data));
+    uint32_t size, start = 0, lines_seen = 0;
+    if (result < 0) { print_fs_error(result); return; }
+    size = (uint32_t)result;
+    page_begin();
+    if (mode == 0) {
+        uint32_t end = 0;
+        while (end < size && lines_seen < 10) if (view_data[end++] == '\n') lines_seen++;
+        page_range(0, end);
+    } else if (mode == 1) {
+        uint32_t end = size;
+        if (end && view_data[end - 1] == '\n') end--;
+        while (end && lines_seen < 10) {
+            end--;
+            if (view_data[end] == '\n' && ++lines_seen == 10) start = end + 1;
+        }
+        page_range(start, size);
+    } else {
+        uint32_t n = 0;
+        while (needle[n]) n++;
+        while (start < size && !page_cancelled) {
+            uint32_t end = start;
+            uint8_t found = 0;
+            while (end < size && view_data[end] != '\n') end++;
+            for (uint32_t i = start; i + n <= end && !found; i++) {
+                uint32_t j = 0;
+                while (j < n && view_data[i + j] == (uint8_t)needle[j]) j++;
+                if (j == n) found = 1;
+            }
+            if (found) page_range(start, end < size ? end + 1 : end);
+            start = end < size ? end + 1 : end;
+        }
+    }
+}
+
+static void hexdump_command(const char *name)
+{
+    static const char digits[] = "0123456789ABCDEF";
+    int32_t result = fs_read(name, view_data, sizeof(view_data));
+    if (result < 0) { print_fs_error(result); return; }
+    page_begin();
+    for (uint32_t i = 0; i < (uint32_t)result && !page_cancelled; i += 8) {
+        for (int32_t shift = 28; shift >= 0; shift -= 4) page_char(digits[(i >> shift) & 15]);
+        page_text(": ");
+        for (uint32_t j = 0; j < 8 && i + j < (uint32_t)result; j++) {
+            uint8_t b = view_data[i + j];
+            page_char(digits[b >> 4]);
+            page_char(digits[b & 15]);
+            page_char(' ');
+        }
+        page_char('\n');
+    }
+}
+
+static void wget_command(char *argument)
+{
+    struct NetHttpResult result;
+    char *url = argument, *target = 0, *p;
+    int32_t status;
+    while (*url == ' ') url++;
+    if (!*url) { print_text("Usage: wget URL [file]\n"); return; }
+    p = url;
+    while (*p && *p != ' ') p++;
+    if (*p) {
+        *p++ = 0;
+        target = single_argument(p);
+        if (!target) { print_text("Usage: wget URL [file]\n"); return; }
+    } else {
+        char *start = url;
+        if (starts_with(start, "http://")) start += 7;
+        while (*start && *start != '/') start++;
+        if (!*start || !start[1]) target = "index.html";
+        else {
+            target = start + 1;
+            for (p = target; *p && *p != '?' && *p != '#'; p++) if (*p == '/') target = p + 1;
+            if (*p || !*target) { print_text("Use wget URL file for this URL\n"); return; }
+        }
+    }
+    status = fs_read(target, 0, 0);
+    if (status >= 0 || status == FS_IS_DIR) { print_text("Error: destination exists\n"); return; }
+    if (status != FS_NOT_FOUND) { print_fs_error(status); return; }
+    print_text("HTTP: downloading...\n");
+    gui_invalidate_console();
+    gui_update(timer_get_ticks(), timer_get_seconds());
+    status = net_http_get_into(url, &result, view_data, DOWNLOAD_LIMIT);
+    if (status != NET_OK) { print_text("Error: HTTP download failed\n"); return; }
+    if (result.status[9] != '2') { print_text("Error: HTTP status not 2xx\n"); return; }
+    if (result.truncated || result.body_length != result.body_total) { print_text("Error: download exceeds HTTP limit\n"); return; }
+    status = fs_create(target);
+    if (status != FS_OK) { print_fs_error(status); return; }
+    status = fs_write(target, view_data, result.body_length);
+    if (status != FS_OK) { fs_remove(target); print_fs_error(status); return; }
+    print_text("Saved "); print_number(result.body_length); print_text(" bytes to "); print_text(target); new_line();
+}
+
 void lunsole_init(void)
 {
+    history_count = 0;
     reset_screen();
     print_text("Lunsole v0.1\nType help for commands\n");
     prompt();
+}
+
+static void execute(void);
+
+int32_t lunsole_run_script(const char *path)
+{
+    static char script[4097];
+    char saved[INPUT_MAX + 1];
+    uint32_t saved_length = input_length;
+    static uint8_t running;
+    int32_t count;
+    uint32_t pos = 0, lines_count = 0;
+    if (running || !path) return -1;
+    count = fs_read(path, script, 4096);
+    if (count < 0 || fs_read_at(path, 4096, script + 4096, 1) != 0) return -1;
+    script[count] = 0;
+    while (pos < (uint32_t)count) {
+        uint32_t start = pos, length;
+        while (pos < (uint32_t)count && script[pos] != '\n') {
+            if ((script[pos] < 32 || script[pos] > 126) && script[pos] != '\r') return -1;
+            pos++;
+        }
+        length = pos - start;
+        if (length && script[start + length - 1] == '\r') length--;
+        if (length > INPUT_MAX || ++lines_count > 64) return -1;
+        for (uint32_t j = 0; j < length; j++) if (script[start + j] == '\r') return -1;
+        if (pos < (uint32_t)count) pos++;
+    }
+    for (uint32_t i = 0; i <= INPUT_MAX; i++) saved[i] = input[i];
+    running = 1;
+    pos = 0;
+    while (pos < (uint32_t)count) {
+        uint32_t start = pos, length;
+        while (pos < (uint32_t)count && script[pos] != '\n') pos++;
+        length = pos - start;
+        if (length && script[start + length - 1] == '\r') length--;
+        if (pos < (uint32_t)count) pos++;
+        while (length && script[start] == ' ') { start++; length--; }
+        while (length && script[start + length - 1] == ' ') length--;
+        for (uint32_t i = 0; i < length; i++) input[i] = script[start + i];
+        input[length] = 0;
+        if (!length) continue;
+        if (!(equal(input, "echo") || starts_with(input, "echo ") || equal(input, "ls") ||
+              starts_with(input, "ls ") || starts_with(input, "cat ") || starts_with(input, "touch ") ||
+              starts_with(input, "rm ") || starts_with(input, "mkdir ") || equal(input, "time") ||
+              equal(input, "uptime") || equal(input, "version") || equal(input, "df") ||
+              equal(input, "mem") || equal(input, "hostname") || starts_with(input, "cp ") ||
+              starts_with(input, "mv ") || starts_with(input, "rmdir "))) {
+            print_text("Script: command not allowed\n");
+            running = 0;
+            for (uint32_t i = 0; i <= INPUT_MAX; i++) input[i] = saved[i];
+            input_length = saved_length;
+            gui_invalidate_console();
+            return -1;
+        }
+        print_text(input);
+        execute();
+    }
+    running = 0;
+    for (uint32_t i = 0; i <= INPUT_MAX; i++) input[i] = saved[i];
+    input_length = saved_length;
+    gui_invalidate_console();
+    return 0;
 }
 
 static void execute(void)
 {
     new_line();
     if (equal(input, "help")) {
-        print_text("help clear time uptime reboot echo\nls touch cat rm run\nfloppy_ls floppy_load net_test\nhttp_get\n");
+        print_text("help clear time uptime reboot echo\nls mkdir touch cat rm cp mv rmdir\ntree head tail grep hexdump\nversion df mem hostname history !!\nrun run_script fileman savefs\nfloppy_ls floppy_load net_test\nhttp_get wget ping\n");
+    } else if (equal(input, "version")) {
+        print_text("Lumo OS v1.0\nLumo kernel v1.0\n");
+    } else if (equal(input, "hostname")) {
+        print_text("lumo-pc\n");
+    } else if (equal(input, "mem")) {
+        print_text("Configured RAM: 64 MiB (QEMU)\n");
+    } else if (equal(input, "df")) {
+        uint32_t used = fs_used_bytes();
+        print_text("RAM disk used: "); print_number(used);
+        print_text(" B\nRAM disk free: "); print_number(FS_POOL_SIZE - used);
+        print_text(" B\n");
+    } else if (equal(input, "history")) {
+        show_history();
+    } else if (equal(input, "cp") || equal(input, "mv")) {
+        print_text("Usage: cp|mv source destination\n");
+    } else if (starts_with(input, "cp ") || starts_with(input, "mv ")) {
+        char *source, *target;
+        uint8_t copy = input[0] == 'c';
+        if (!two_arguments(input + 3, &source, &target)) print_text("Usage: cp|mv source destination\n");
+        else {
+            int32_t result = copy ? fs_copy(source, target) : fs_move(source, target);
+            if (result != FS_OK) print_fs_error(result);
+        }
+    } else if (equal(input, "rmdir")) {
+        print_text("Usage: rmdir path\n");
+    } else if (starts_with(input, "rmdir ")) {
+        char *path = single_argument(input + 6);
+        int32_t result = path ? fs_rmdir(path) : FS_INVALID;
+        if (result != FS_OK) print_fs_error(result);
+    } else if (equal(input, "tree")) {
+        tree_command("/");
+    } else if (starts_with(input, "tree ")) {
+        char *path = single_argument(input + 5);
+        if (path) tree_command(path);
+        else print_text("Usage: tree [path]\n");
+    } else if (starts_with(input, "head ") || starts_with(input, "tail ")) {
+        uint8_t mode = input[0] == 't';
+        char *path = single_argument(input + 5);
+        if (path) text_view(path, mode, 0);
+        else print_text("Usage: head|tail file\n");
+    } else if (starts_with(input, "grep ")) {
+        char *needle, *path;
+        if (two_arguments(input + 5, &needle, &path)) text_view(path, 2, needle);
+        else print_text("Usage: grep text file\n");
+    } else if (starts_with(input, "hexdump ")) {
+        char *path = single_argument(input + 8);
+        if (path) hexdump_command(path);
+        else print_text("Usage: hexdump file\n");
+    } else if (equal(input, "head") || equal(input, "tail") || equal(input, "grep") || equal(input, "hexdump")) {
+        print_text("Error: missing argument\n");
+    } else if (equal(input, "wget")) {
+        print_text("Usage: wget URL [file]\n");
+    } else if (starts_with(input, "wget ")) {
+        wget_command(input + 5);
+    } else if (equal(input, "ping") || starts_with(input, "ping ")) {
+        print_text("Not implemented\n");
     } else if (equal(input, "clear")) {
         reset_screen();
     } else if (equal(input, "reboot")) {
         keyboard_reboot();
         print_text("Error: reboot failed\n");
+    } else if (equal(input, "fileman")) {
+        if (program_run_builtin_fileman() != LXE_OK) print_text("Error: cannot start FileMan\n");
+    } else if (equal(input, "savefs")) {
+        print_text("Saving RAM disk...\n");
+        gui_invalidate_console();
+        gui_update(timer_get_ticks(), timer_get_seconds());
+        if (snapshot_save() == 0) print_text("Saved to data image\n");
+        else print_text("Error: data image not saved\n");
     } else if (equal(input, "floppy_ls")) {
         list_floppy();
     } else if (equal(input, "net_test")) {
@@ -519,7 +876,15 @@ static void execute(void)
         print_text(text);
         new_line();
     } else if (equal(input, "ls") || equal(input, "ls /")) {
-        list_files();
+        list_files("/");
+    } else if (starts_with(input, "ls ")) {
+        char *path = single_argument(input + 3);
+        if (path) list_files(path);
+        else print_text("Usage: ls /path\n");
+    } else if (starts_with(input, "mkdir ")) {
+        char *path = single_argument(input + 6);
+        int32_t result = path ? fs_mkdir(path) : FS_INVALID;
+        if (result != FS_OK) print_fs_error(result);
     } else if (equal(input, "touch") || equal(input, "cat") || equal(input, "rm")) {
         print_text("Error: expected one file name\n");
     } else if (starts_with(input, "touch ")) {
@@ -528,6 +893,11 @@ static void execute(void)
         file_command(input + 3, 1);
     } else if (starts_with(input, "cat ")) {
         file_command(input + 4, 2);
+    } else if (equal(input, "run_script")) {
+        print_text("Usage: run_script /path.SH\n");
+    } else if (starts_with(input, "run_script ")) {
+        char *path = single_argument(input + 11);
+        if (!path || lunsole_run_script(path) != 0) print_text("Error: script failed or refused\n");
     } else if (equal(input, "run")) {
         print_text("Usage: run name.lxe\n");
     } else if (starts_with(input, "run ")) {
@@ -549,6 +919,22 @@ static void execute(void)
 void lunsole_input(char character)
 {
     if (character == '\n') {
+        if (equal(input, "!!")) {
+            if (!history_count) {
+                new_line();
+                print_text("History is empty\n");
+                prompt();
+                return;
+            }
+            for (uint32_t i = 0; i <= INPUT_MAX; i++) {
+                input[i] = history_entries[history_count - 1][i];
+                if (!input[i]) break;
+            }
+            new_line();
+            print_text("Repeat: ");
+            print_text(input);
+        }
+        history_add(input);
         execute();
     } else if (character == '\b') {
         if (input_length > 0) {
