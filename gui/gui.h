@@ -3,6 +3,8 @@
 
 #include <stdint.h>
 
+void gui_splash_begin(void);
+void gui_splash_progress(uint32_t completed);
 void gui_init(void);
 void gui_update(uint32_t ticks, uint32_t seconds);
 void gui_mouse_event(int32_t dx, int32_t dy, uint8_t buttons);

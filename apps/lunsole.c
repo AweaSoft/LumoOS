@@ -7,6 +7,8 @@
 #include "../kernel/fat12.h"
 #include "../drivers/floppy.h"
 #include "../drivers/keyboard.h"
+#include "../drivers/e1000.h"
+#include "../net/net.h"
 
 #define COLUMNS 46
 #define ROWS 17
@@ -326,6 +328,154 @@ static void list_floppy(void)
     else if (result < 0) print_text("Error: invalid FAT12 disk\n");
 }
 
+static uint8_t net_packet[2048];
+
+static void print_hex_byte(uint8_t value)
+{
+    static const char digits[] = "0123456789ABCDEF";
+    print_char(digits[value >> 4]);
+    print_char(digits[value & 15]);
+}
+
+static uint8_t is_gateway_reply(const uint8_t *packet, int32_t length, const uint8_t *mac)
+{
+    static const uint8_t gateway[4] = { 10, 0, 2, 2 };
+    static const uint8_t local[4] = { 10, 0, 2, 15 };
+    if (length < 42 || packet[12] != 0x08 || packet[13] != 0x06 ||
+        packet[14] != 0 || packet[15] != 1 || packet[16] != 0x08 || packet[17] != 0 ||
+        packet[18] != 6 || packet[19] != 4 || packet[20] != 0 || packet[21] != 2) return 0;
+    for (uint32_t i = 0; i < 4; i++) {
+        if (packet[28 + i] != gateway[i] || packet[38 + i] != local[i]) return 0;
+    }
+    for (uint32_t i = 0; i < 6; i++) {
+        if (packet[32 + i] != mac[i]) return 0;
+    }
+    return 1;
+}
+
+static void net_test(void)
+{
+    uint8_t mac[6];
+    uint8_t request[60];
+    int32_t status = e1000_status();
+    uint32_t before_irq;
+    uint32_t start;
+    uint8_t reply = 0;
+
+    if (status != E1000_OK) {
+        if (status == E1000_NOT_FOUND) print_text("E1000 not found\n");
+        else if (status == E1000_BAD_BAR) print_text("E1000: unsupported MMIO BAR\n");
+        else if (status == E1000_BAD_IRQ) print_text("E1000: unsupported IRQ\n");
+        else if (status == E1000_RESET_TIMEOUT) print_text("E1000: reset timed out\n");
+        else if (status == E1000_PCI_COMMAND) print_text("E1000: PCI enable failed\n");
+        else print_text("E1000: initialization failed\n");
+        return;
+    }
+    e1000_get_mac(mac);
+    print_text("E1000 MAC ");
+    for (uint32_t i = 0; i < 6; i++) {
+        if (i != 0) print_char(':');
+        print_hex_byte(mac[i]);
+    }
+    print_text(" IRQ ");
+    print_number(e1000_irq_line());
+    new_line();
+    if (!e1000_link_up()) {
+        print_text("E1000: link down\n");
+        return;
+    }
+    while (e1000_receive_packet(net_packet, sizeof(net_packet)) > 0) {}
+    before_irq = e1000_irq_count();
+    for (uint32_t i = 0; i < sizeof(request); i++) request[i] = 0;
+    for (uint32_t i = 0; i < 6; i++) {
+        request[i] = 0xFF;
+        request[6 + i] = mac[i];
+        request[22 + i] = mac[i];
+    }
+    request[12] = 0x08;
+    request[13] = 0x06;
+    request[15] = 1;
+    request[16] = 0x08;
+    request[18] = 6;
+    request[19] = 4;
+    request[21] = 1;
+    request[28] = 10;
+    request[30] = 2;
+    request[31] = 15;
+    request[38] = 10;
+    request[40] = 2;
+    request[41] = 2;
+    status = e1000_send_packet(request, sizeof(request));
+    if (status != E1000_OK) {
+        print_text(status == E1000_TX_BUSY ? "E1000: TX ring busy\n" : "E1000: TX failed\n");
+        return;
+    }
+    print_text("ARP request queued: 10.0.2.2\n");
+    start = timer_get_ticks();
+    while ((uint32_t)(timer_get_ticks() - start) < 200) {
+        int32_t length;
+        while ((length = e1000_receive_packet(net_packet, sizeof(net_packet))) > 0) {
+            if (is_gateway_reply(net_packet, length, mac)) reply = 1;
+        }
+        if (reply && e1000_tx_complete()) break;
+        __asm__ volatile ("hlt");
+    }
+    print_text(e1000_tx_complete() ? "TX descriptor complete\n" : "TX completion timeout\n");
+    print_text(reply ? "RX: gateway ARP reply\n" : "RX: no ARP reply in 2s\n");
+    print_text("RX total ");
+    print_number(e1000_rx_count());
+    print_text(" dropped ");
+    print_number(e1000_rx_dropped());
+    print_text(" IRQ delta ");
+    print_number(e1000_irq_count() - before_irq);
+    new_line();
+}
+
+static void http_command(char *argument)
+{
+    char *url = single_argument(argument);
+    struct NetHttpResult result;
+    int32_t status;
+    if (url == 0) {
+        print_text("Usage: http_get host[:port][/path]\n");
+        return;
+    }
+    print_text("HTTP: connecting...\n");
+    gui_invalidate_console();
+    gui_update(timer_get_ticks(), timer_get_seconds());
+    status = net_http_get(url, &result);
+    if (status != NET_OK) {
+        if (status == NET_BAD_URL) print_text("HTTP: invalid URL or unsupported HTTPS\n");
+        else if (status == NET_NO_DEVICE) print_text("HTTP: E1000 unavailable\n");
+        else if (status == NET_LINK_DOWN) print_text("HTTP: link down\n");
+        else if (status == NET_ARP_TIMEOUT) print_text("HTTP: ARP timeout\n");
+        else if (status == NET_DNS_TIMEOUT) print_text("HTTP: DNS timeout\n");
+        else if (status == NET_DNS_ERROR) print_text("HTTP: DNS lookup failed\n");
+        else if (status == NET_TCP_TIMEOUT) print_text("HTTP: TCP timeout\n");
+        else if (status == NET_TCP_RESET) print_text("HTTP: connection reset\n");
+        else if (status == NET_HTTP_ERROR) print_text("HTTP: invalid or incomplete response\n");
+        else print_text("HTTP: network error\n");
+        return;
+    }
+    for (uint32_t i = 0; result.status[i] != '\0'; i++) {
+        char ch = result.status[i];
+        print_char(ch >= 32 && ch <= 126 ? ch : '?');
+    }
+    new_line();
+    for (uint32_t i = 0; i < result.body_length; i++) {
+        uint8_t ch = result.body[i];
+        if (ch == '\n') print_char('\n');
+        else if (ch == '\r') continue;
+        else if (ch == '\t') print_char(' ');
+        else print_char(ch >= 32 && ch <= 126 ? (char)ch : '?');
+    }
+    if (result.body_length != 0 && result.body[result.body_length - 1] != '\n') new_line();
+    print_text("Body bytes: ");
+    print_number(result.body_total);
+    if (result.truncated) print_text(" (preview/limit)");
+    new_line();
+}
+
 void lunsole_init(void)
 {
     reset_screen();
@@ -337,7 +487,7 @@ static void execute(void)
 {
     new_line();
     if (equal(input, "help")) {
-        print_text("help clear time uptime reboot echo\nls touch cat rm run\nfloppy_ls floppy_load\n");
+        print_text("help clear time uptime reboot echo\nls touch cat rm run\nfloppy_ls floppy_load net_test\nhttp_get\n");
     } else if (equal(input, "clear")) {
         reset_screen();
     } else if (equal(input, "reboot")) {
@@ -345,6 +495,12 @@ static void execute(void)
         print_text("Error: reboot failed\n");
     } else if (equal(input, "floppy_ls")) {
         list_floppy();
+    } else if (equal(input, "net_test")) {
+        net_test();
+    } else if (equal(input, "http_get")) {
+        print_text("Usage: http_get host[:port][/path]\n");
+    } else if (starts_with(input, "http_get ")) {
+        http_command(input + 9);
     } else if (equal(input, "uptime")) {
         print_text("Uptime: ");
         print_number(timer_get_ticks() / 100);

@@ -344,6 +344,17 @@ static void draw_small_text(int32_t x, int32_t y, const char *text, uint32_t col
     }
 }
 
+static void draw_lemon(int32_t left, int32_t top, int32_t scale)
+{
+    for (uint32_t y = 0; y < 80; y++) {
+        for (uint32_t x = 0; x < 80; x++) {
+            uint8_t packed = wallpaper_lemon[(y * 80 + x) / 2];
+            uint8_t color = (x & 1) ? packed & 0x0F : packed >> 4;
+            if (color != 3) gui_rect(left + (int32_t)x * scale, top + (int32_t)y * scale, scale, scale, image_palette[color]);
+        }
+    }
+}
+
 static void draw_wallpaper(void)
 {
     for (int32_t y = 0; y < HEIGHT; y++) {
@@ -352,13 +363,7 @@ static void draw_wallpaper(void)
         uint32_t blue = 35U + (uint32_t)y * 13U / HEIGHT;
         gui_rect(0, y, WIDTH, 1, (red << 16) | (green << 8) | blue);
     }
-    for (uint32_t y = 0; y < 80; y++) {
-        for (uint32_t x = 0; x < 80; x++) {
-            uint8_t packed = wallpaper_lemon[(y * 80 + x) / 2];
-            uint8_t color = (x & 1) ? packed & 0x0F : packed >> 4;
-            if (color != 3) gui_rect(312 + (int32_t)x * 5, 155 + (int32_t)y * 5, 5, 5, image_palette[color]);
-        }
-    }
+    draw_lemon(312, 155, 5);
     gui_rect(0, 0, WIDTH, 40, DEEP_GREEN);
     gui_rect(0, 38, WIDTH, 2, GOLD);
     gui_rect(0, TASKBAR_Y, WIDTH, 50, DEEP_GREEN);
@@ -386,6 +391,45 @@ static void present_rect(struct rectangle rect)
         uint32_t video_offset = (uint32_t)y * video_pitch + (uint32_t)rect.left * 4;
         copy_pixels((void *)(video + video_offset), frame + source_offset, width);
     }
+}
+
+static void splash_title(int32_t x, int32_t y, const char *text)
+{
+    while (*text != '\0') {
+        for (uint32_t row = 0; row < 7; row++) {
+            uint8_t bits = font_row(*text, row);
+            for (uint32_t column = 0; column < 5; column++) {
+                if (bits & (1U << (4 - column))) gui_rect(x + (int32_t)column * 4, y + (int32_t)row * 4, 4, 4, CREAM);
+            }
+        }
+        x += 24;
+        text++;
+    }
+}
+
+void gui_splash_begin(void)
+{
+    const volatile struct video_info *info = (const volatile struct video_info *)0x6800;
+    struct rectangle screen = {0, 0, WIDTH, HEIGHT};
+    video = (volatile uint8_t *)(uintptr_t)info->address;
+    video_pitch = info->pitch;
+    clip = screen;
+    gui_rect(0, 0, WIDTH, HEIGHT, DEEP_GREEN);
+    draw_lemon((WIDTH - 400) / 2, (HEIGHT - 400) / 2, 5);
+    splash_title((WIDTH - (7 * 24 - 4)) / 2, 600, "Lumo OS");
+    gui_draw_text((WIDTH - (22 * 12 - 2)) / 2, 645, "Loading LuCore v0.1...", LIGHT_GREEN);
+    gui_rect((WIDTH - 320) / 2, 692, 320, 18, LIGHT_GREEN);
+    gui_rect((WIDTH - 316) / 2, 694, 316, 14, DEEP_GREEN);
+    present_rect(screen);
+}
+
+void gui_splash_progress(uint32_t completed)
+{
+    struct rectangle bar = {(WIDTH - 316) / 2, 694, (WIDTH + 316) / 2, 708};
+    if (completed > 3) completed = 3;
+    gui_rect(bar.left, bar.top, 316, 14, DEEP_GREEN);
+    gui_rect(bar.left, bar.top, (int32_t)(316U * completed / 3U), 14, GOLD);
+    present_rect(bar);
 }
 
 static uint32_t cursor_color(int32_t dx, int32_t dy, uint32_t background)

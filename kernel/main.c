@@ -3,20 +3,51 @@
 #include "../drivers/timer.h"
 #include "../drivers/mouse.h"
 #include "../drivers/keyboard.h"
+#include "../drivers/e1000.h"
 #include "../gui/gui.h"
+
+static uint8_t splash_timer_failed;
+
+static void splash_wait(uint32_t start, uint32_t duration)
+{
+    if (splash_timer_failed) return;
+    for (uint32_t guard = 0; guard < 1000000000U; guard++) {
+        if ((uint32_t)(timer_get_ticks() - start) >= duration) return;
+        __asm__ volatile ("pause");
+    }
+    splash_timer_failed = 1;
+}
 
 void main(void)
 {
     struct mouse_event event;
     char character;
+    uint32_t splash_start;
+    uint8_t mouse_ready;
 
-    fs_init();
-    gui_init();
+    gui_splash_begin();
     interrupts_init();
     timer_init();
-    keyboard_init();
-    if (!mouse_init()) gui_mouse_error();
     interrupts_enable();
+    splash_start = timer_get_ticks();
+    splash_wait(splash_start, 250);
+
+    keyboard_init();
+    mouse_ready = mouse_init();
+    if (e1000_init() == E1000_OK) interrupts_unmask_e1000(e1000_irq_line());
+    interrupts_unmask_devices();
+    gui_splash_progress(1);
+    splash_wait(splash_start, 500);
+
+    fs_init();
+    gui_splash_progress(2);
+    splash_wait(splash_start, 750);
+
+    gui_init();
+    if (!mouse_ready) gui_mouse_error();
+    gui_splash_progress(3);
+    splash_wait(splash_start, 1000);
+    gui_update(timer_get_ticks(), timer_get_seconds());
 
     for (;;) {
         while (mouse_pop_event(&event)) gui_mouse_event(event.dx, event.dy, event.buttons);

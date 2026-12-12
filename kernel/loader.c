@@ -3,6 +3,7 @@
 #include "fs.h"
 #include "../apps/lunsole.h"
 #include "../gui/gui.h"
+#include "../drivers/timer.h"
 
 extern void lxe_call(uint32_t address, const struct LxeApi *api, const char *argument);
 
@@ -41,7 +42,9 @@ static const struct LxeApi program_api = {
     gui_app_idle,
     gui_app_get_mouse_event,
     gui_app_clear,
-    gui_app_mouse_buttons
+    gui_app_mouse_buttons,
+    net_http_get_into,
+    timer_get_ticks
 };
 
 static uint32_t read_u32(const uint8_t *bytes)

@@ -2,6 +2,7 @@
 #define LUMO_LOADER_H
 
 #include <stdint.h>
+#include "../net/net.h"
 
 #define LXE_LOAD_ADDRESS 0x01000000U
 #define LXE_MAX_CODE_SIZE 65536U
@@ -31,6 +32,8 @@ struct LxeApi {
     int32_t (*gui_get_mouse_event)(int32_t *x, int32_t *y, uint32_t *buttons);
     void (*gui_clear)(int32_t x, int32_t y, int32_t width, int32_t height);
     uint32_t (*gui_get_mouse_buttons)(void);
+    int32_t (*http_get)(const char *url, struct NetHttpResult *result, uint8_t *body, uint32_t capacity);
+    uint32_t (*get_ticks)(void);
 };
 
 int32_t program_run(const char *name);
