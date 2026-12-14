@@ -52,6 +52,62 @@
 
 ---
 
+## 📸 Скриншоты
+
+Все снимки сделаны в **QEMU** из этой сборки LumoOS, в разрешении 1280×720. Это настоящие окна системы, а не макеты. Файлы находятся в папке [`screenshots/`](screenshots/).
+
+### Рабочий стол и системные окна
+
+| Рабочий стол | Меню LUMO |
+|---|---|
+| ![Рабочий стол LumoOS](screenshots/01-desktop.png) | ![Меню LUMO](screenshots/02-start-menu.png) |
+
+| Lunsole и Settings | Settings поверх Image Viewer |
+|---|---|
+| ![Lunsole и Settings на рабочем столе](screenshots/21-system-windows.png) | ![Settings поверх Image Viewer](screenshots/13-viewer-settings-overlay.png) |
+
+> **Как устроены окна:** на первом снимке одновременно открыты два системных окна; на втором настройки открыты поверх приложения. Это не полноценная параллельная многозадачность: LXE запускаются синхронно, а вложенный запуск ограничен. Неактивная программа не продолжает независимо выполняться как отдельный процесс.
+
+### Приложения
+
+| FileMan | Lunsole |
+|---|---|
+| ![FileMan](screenshots/03-fileman.png) | ![Консоль Lunsole с командой help](screenshots/20-lunsole.png) |
+
+| Lext | Lord LumTab |
+|---|---|
+| ![Текстовый редактор Lext](screenshots/04-lext.png) | ![Текстовый редактор Lord LumTab](screenshots/05-lumtab.png) |
+
+| TabPoint | Mines |
+|---|---|
+| ![Редактор презентаций TabPoint](screenshots/06-tabpoint.png) | ![Игра Mines](screenshots/07-mines.png) |
+
+| Calculator | Clock |
+|---|---|
+| ![Калькулятор](screenshots/08-calculator.png) | ![Часы, таймер и будильник](screenshots/09-clock.png) |
+
+| Настройка сети | Image Viewer |
+|---|---|
+| ![Ручная настройка сети](screenshots/10-network.png) | ![Просмотр изображения в Image Viewer](screenshots/11-viewer.png) |
+
+[Пуск поверх Image Viewer](screenshots/12-viewer-start-overlay.png) · [Пример оконной программы WINDOW.LXE](screenshots/19-window-demo.png)
+
+### Libo: страницы AweaSoft
+
+Во время съёмки все четыре страницы были открыты в Libo по HTTP; каждая вернула `200 OK`. Содержимое сайтов может измениться.
+
+| [Каталог программ](http://aweasoft.xsph.ru/) | [Обычная страница — новости](http://aweasoft.xsph.ru/news/) |
+|---|---|
+| ![Каталог программ AweaSoft в Libo](screenshots/15-libo-programs.png) | ![Страница новостей в Libo](screenshots/16-libo-news.png) |
+
+| [Лимонная станция — проверка CSS](http://aweasoft.xsph.ru/lstation/) | [Проверка картинок](http://aweasoft.xsph.ru/pictures/) |
+|---|---|
+| ![Лимонная станция с CSS в Libo](screenshots/17-libo-css.png) | ![Страница с изображением в Libo](screenshots/18-libo-picture.png) |
+
+> HTTP не защищает скачиваемые файлы от подмены. Поддержка CSS и изображений в Libo ограничена; подробности — ниже.
+
+---
+
 ## 🚀 Сборка и запуск
 
 ### Что понадобится
