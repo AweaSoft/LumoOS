@@ -172,6 +172,17 @@ int32_t fs_read_at(const char *path, uint32_t offset, void *buffer, uint32_t siz
 
 int32_t fs_read(const char *path, void *buffer, uint32_t size) { return fs_read_at(path, 0, buffer, size); }
 
+int32_t fs_stat(const char *path, uint32_t *size, uint32_t *is_directory)
+{
+    int32_t index;
+    if (!size || !is_directory) return FS_INVALID;
+    index = lookup(path);
+    if (index < 0) return index;
+    *size = nodes[index].size;
+    *is_directory = nodes[index].is_directory;
+    return FS_OK;
+}
+
 int32_t fs_remove(const char *path)
 {
     int32_t index = lookup(path);

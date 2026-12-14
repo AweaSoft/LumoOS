@@ -1,8 +1,11 @@
 #include <stdint.h>
 #include "lunsole.h"
+#include "text_edit.h"
+#include "../kernel/clipboard.h"
 #include "../gui/gui.h"
 #include "../drivers/timer.h"
 #include "../kernel/fs.h"
+#include "../kernel/interrupts.h"
 #include "../kernel/snapshot.h"
 #include "../kernel/loader.h"
 #include "../kernel/fat12.h"
@@ -13,13 +16,17 @@
 
 #define COLUMNS 46
 #define ROWS 17
-#define INPUT_MAX (COLUMNS - 2)
+#define INPUT_MAX 255
 
 static char lines[ROWS][COLUMNS + 1];
 static char input[INPUT_MAX + 1];
 static uint32_t cursor_row;
 static uint32_t cursor_column;
 static uint32_t input_length;
+static uint32_t input_excess;
+static struct TextEdit input_editor;
+static uint32_t input_origin_row, input_origin_column;
+static uint32_t input_end_row, input_end_column;
 
 static void clear_line(uint32_t row)
 {
@@ -96,8 +103,37 @@ static void print_number(uint32_t value)
 static void prompt(void)
 {
     input_length = 0;
+    input_excess = 0;
     input[0] = '\0';
-    print_text("> ");
+    print_text("PC-USER > ");
+    input_origin_row = cursor_row;
+    input_origin_column = cursor_column;
+    input_end_row = cursor_row;
+    input_end_column = cursor_column;
+    input_editor = (struct TextEdit){input, &input_length, INPUT_MAX, 0, 0};
+}
+
+static void redraw_input(void)
+{
+    uint32_t position;
+    for (uint32_t row = input_origin_row; row < ROWS; row++) {
+        uint32_t begin = row == input_origin_row ? input_origin_column : 0;
+        for (uint32_t col = begin; col < COLUMNS; col++) lines[row][col] = ' ';
+    }
+    cursor_row = input_origin_row;
+    cursor_column = input_origin_column;
+    for (uint32_t i = 0; i < input_length; i++) {
+        if (cursor_column == COLUMNS && cursor_row == ROWS - 1 && input_origin_row) input_origin_row--;
+        print_char(input[i]);
+    }
+    input_end_row = cursor_row;
+    input_end_column = cursor_column;
+    position = input_origin_column + input_editor.cursor;
+    cursor_row = input_origin_row + position / COLUMNS;
+    cursor_column = position % COLUMNS;
+    if (cursor_column == 0 && input_editor.cursor == input_length && input_editor.cursor != 0) {
+        cursor_row--; cursor_column = COLUMNS;
+    }
 }
 
 static char *single_argument(char *text)
@@ -292,9 +328,23 @@ void lunsole_notify(const char *text)
     new_line();
     print_text(text);
     new_line();
-    print_text("> ");
-    print_text(input);
+    print_text("PC-USER > ");
+    input_origin_row = cursor_row;
+    input_origin_column = cursor_column;
+    redraw_input();
     gui_invalidate_console();
+}
+
+void lunsole_keyboard_debug_service(void)
+{
+    static const char digits[] = "0123456789ABCDEF";
+    uint8_t status, code;
+    for (uint32_t i = 0; i < 16 && keyboard_debug_take(&status, &code); i++) {
+        char text[] = "KBD S=00 SC=00";
+        text[6] = digits[status >> 4]; text[7] = digits[status & 15];
+        text[12] = digits[code >> 4]; text[13] = digits[code & 15];
+        lunsole_notify(text);
+    }
 }
 
 static uint32_t floppy_page_lines;
@@ -308,7 +358,8 @@ static int32_t floppy_list_item(const char *name)
         print_text("-- More: key / Esc --");
         gui_invalidate_console();
         gui_update(timer_get_ticks(), timer_get_seconds());
-        while (!keyboard_pop_char(&character)) __asm__ volatile ("hlt");
+        while (!keyboard_pop_char(&character)) { lunsole_keyboard_debug_service(); __asm__ volatile ("hlt"); }
+        lunsole_keyboard_debug_service();
         new_line();
         floppy_page_lines = 0;
         if (character == '\x1b') {
@@ -451,7 +502,8 @@ static void http_command(char *argument)
     gui_update(timer_get_ticks(), timer_get_seconds());
     status = net_http_get(url, &result);
     if (status != NET_OK) {
-        if (status == NET_BAD_URL) print_text("HTTP: invalid URL or unsupported HTTPS\n");
+        if (status == NET_TLS_ERROR) print_text("HTTPS: TLS connection or verification failed\n");
+        else if (status == NET_BAD_URL) print_text("HTTP: invalid URL\n");
         else if (status == NET_NO_DEVICE) print_text("HTTP: E1000 unavailable\n");
         else if (status == NET_LINK_DOWN) print_text("HTTP: link down\n");
         else if (status == NET_ARP_TIMEOUT) print_text("HTTP: ARP timeout\n");
@@ -542,7 +594,8 @@ static void page_char(char ch)
         print_text("-- More: key / Esc --");
         gui_invalidate_console();
         gui_update(timer_get_ticks(), timer_get_seconds());
-        while (!keyboard_pop_char(&key)) __asm__ volatile ("hlt");
+        while (!keyboard_pop_char(&key)) { lunsole_keyboard_debug_service(); __asm__ volatile ("hlt"); }
+        lunsole_keyboard_debug_service();
         new_line();
         page_lines = 0;
         if (key == 27) { page_cancelled = 1; return; }
@@ -679,7 +732,8 @@ static void wget_command(char *argument)
         if (!target) { print_text("Usage: wget URL [file]\n"); return; }
     } else {
         char *start = url;
-        if (starts_with(start, "http://")) start += 7;
+        if (starts_with(start, "https://")) start += 8;
+        else if (starts_with(start, "http://")) start += 7;
         while (*start && *start != '/') start++;
         if (!*start || !start[1]) target = "index.html";
         else {
@@ -695,7 +749,7 @@ static void wget_command(char *argument)
     gui_invalidate_console();
     gui_update(timer_get_ticks(), timer_get_seconds());
     status = net_http_get_into(url, &result, view_data, DOWNLOAD_LIMIT);
-    if (status != NET_OK) { print_text("Error: HTTP download failed\n"); return; }
+    if (status != NET_OK) { print_text("Error: download failed, code "); print_number((uint32_t)(-status)); new_line(); return; }
     if (result.status[9] != '2') { print_text("Error: HTTP status not 2xx\n"); return; }
     if (result.truncated || result.body_length != result.body_total) { print_text("Error: download exceeds HTTP limit\n"); return; }
     status = fs_create(target);
@@ -719,7 +773,8 @@ int32_t lunsole_run_script(const char *path)
 {
     static char script[4097];
     char saved[INPUT_MAX + 1];
-    uint32_t saved_length = input_length;
+    uint32_t saved_length = input_length, saved_excess = input_excess;
+    struct TextEdit saved_editor = input_editor;
     static uint8_t running;
     int32_t count;
     uint32_t pos = 0, lines_count = 0;
@@ -763,6 +818,9 @@ int32_t lunsole_run_script(const char *path)
             running = 0;
             for (uint32_t i = 0; i <= INPUT_MAX; i++) input[i] = saved[i];
             input_length = saved_length;
+            input_excess = saved_excess;
+            input_editor = saved_editor;
+            redraw_input();
             gui_invalidate_console();
             return -1;
         }
@@ -772,6 +830,9 @@ int32_t lunsole_run_script(const char *path)
     running = 0;
     for (uint32_t i = 0; i <= INPUT_MAX; i++) input[i] = saved[i];
     input_length = saved_length;
+    input_excess = saved_excess;
+    input_editor = saved_editor;
+    redraw_input();
     gui_invalidate_console();
     return 0;
 }
@@ -780,7 +841,20 @@ static void execute(void)
 {
     new_line();
     if (equal(input, "help")) {
-        print_text("help clear time uptime reboot echo\nls mkdir touch cat rm cp mv rmdir\ntree head tail grep hexdump\nversion df mem hostname history !!\nrun run_script fileman savefs\nfloppy_ls floppy_load net_test\nhttp_get wget ping\n");
+        print_text("help clear time uptime reboot echo\nls mkdir touch cat rm cp mv rmdir\ntree head tail grep hexdump\nversion df mem hostname history !!\nkbd_status kbd_debug on|off\nrun run_script fileman savefs\nfloppy_ls floppy_load net_test\nhttp_get wget ping\n");
+    } else if (equal(input, "kbd_debug on")) {
+        keyboard_debug_set(1);
+        print_text("Keyboard debug ON (scancodes)\n");
+    } else if (equal(input, "kbd_debug off")) {
+        keyboard_debug_set(0);
+        print_text("Keyboard debug OFF\n");
+    } else if (equal(input, "kbd_status")) {
+        print_text("KBD init stage: "); print_number(keyboard_init_stage());
+        print_text("  IRQ1 masked: "); print_number(interrupts_keyboard_masked());
+        print_text("\nIRQs: "); print_number(keyboard_irq_count());
+        print_text("  dropped: "); print_number(keyboard_drop_count());
+        print_text("\nDebug: "); print_text(keyboard_debug_enabled() ? "ON" : "OFF");
+        print_text("  log dropped: "); print_number(keyboard_debug_drop_count()); new_line();
     } else if (equal(input, "version")) {
         print_text("Lumo OS v1.0\nLumo kernel v1.0\n");
     } else if (equal(input, "hostname")) {
@@ -918,7 +992,10 @@ static void execute(void)
 
 void lunsole_input(char character)
 {
-    if (character == '\n') {
+    int32_t key = (uint8_t)character;
+    if (key == 10) {
+        cursor_row = input_end_row; cursor_column = input_end_column;
+        if (input_excess) { new_line(); print_text("Error: command too long\n"); prompt(); return; }
         if (equal(input, "!!")) {
             if (!history_count) {
                 new_line();
@@ -936,15 +1013,18 @@ void lunsole_input(char character)
         }
         history_add(input);
         execute();
-    } else if (character == '\b') {
-        if (input_length > 0) {
-            input[--input_length] = '\0';
-            lines[cursor_row][--cursor_column] = ' ';
+    } else {
+        if (key == 8 && input_excess) { input_excess--; return; }
+        if (key >= 32 && key <= 126 && input_length == INPUT_MAX && input_editor.cursor == input_editor.anchor) {
+            if (input_excess != 0xffffffffU) input_excess++;
+            return;
         }
-    } else if (character >= 32 && character <= 126 && input_length < INPUT_MAX) {
-        input[input_length++] = character;
-        input[input_length] = '\0';
-        lines[cursor_row][cursor_column++] = character;
+        if (key == KEY_CTRL_V) {
+            uint32_t size = 0;
+            const char *clip = clipboard_get(&size);
+            for (uint32_t i = 0; i < size; i++) if (clip[i] == '\n') return;
+        }
+        if (text_edit_key(&input_editor, key, COLUMNS, clipboard_set, clipboard_get)) redraw_input();
     }
 }
 
@@ -952,6 +1032,18 @@ void lunsole_draw(int x, int y)
 {
     for (uint32_t row = 0; row < ROWS; row++) {
         gui_draw_text(x, y + (int32_t)row * 18, lines[row], 0x00FFFDF0);
+    }
+    {
+        uint32_t begin = edit_min(input_editor.cursor, input_editor.anchor), end = edit_max(input_editor.cursor, input_editor.anchor);
+        for (uint32_t i = begin; i < end; i++) {
+            uint32_t position = input_origin_column + i;
+            uint32_t row = input_origin_row + position / COLUMNS, col = position % COLUMNS;
+            if (row < ROWS) {
+                char one[2] = {input[i], 0};
+                gui_rect(x + (int32_t)col * 12, y + (int32_t)row * 18, 12, 16, 0x00BDD9A9);
+                gui_draw_text(x + (int32_t)col * 12, y + (int32_t)row * 18, one, 0x00132218);
+            }
+        }
     }
     if (cursor_column < COLUMNS) {
         gui_rect(x + (int32_t)cursor_column * 12, y + (int32_t)cursor_row * 18 + 15, 10, 2, 0x00FFD700);

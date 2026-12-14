@@ -1,11 +1,13 @@
 #include <stdint.h>
 #include "app_window.h"
+#include "text_edit.h"
 
 #define INK 0x00132218U
 #define GREEN 0x002B5735U
 #define CREAM 0x00F5F5DEU
 #define GOLD 0x00FFD700U
 #define WHITE 0x00FFFDF0U
+#define LIGHT_GREEN 0x00BDD9A9U
 #define LIMIT 8192
 #define COLUMNS 49
 #define ROWS 20
@@ -19,27 +21,15 @@ static uint8_t dirty;
 static uint8_t readonly;
 static uint8_t confirm_close;
 static const char *message;
+static struct TextEdit editor;
+static uint8_t clipboard_available;
 
 static void draw(void)
 {
-    uint32_t starts[ROWS];
-    uint32_t lines = 1;
-    uint32_t first;
-    char line[COLUMNS + 1];
-    starts[0] = 0;
-    for (uint32_t i = 0, col = 0; i < length; i++) {
-        if (text[i] == '\n') {
-            starts[(lines++) % ROWS] = i + 1;
-            col = 0;
-        } else {
-            col++;
-            if (col == COLUMNS && i + 1 < length && text[i + 1] != '\n') {
-                starts[(lines++) % ROWS] = i + 1;
-                col = 0;
-            }
-        }
-    }
-    first = lines > ROWS ? lines - ROWS : 0;
+    uint32_t cursor_row, cursor_col, first, row = 0, col = 0;
+    uint32_t begin = edit_min(editor.cursor, editor.anchor), end = edit_max(editor.cursor, editor.anchor);
+    edit_position(&editor, editor.cursor, COLUMNS, &cursor_row, &cursor_col);
+    first = cursor_row >= ROWS ? cursor_row - ROWS + 1 : 0;
     int32_t x = window.x;
     int32_t y = window.y;
     api->gui_rect(x + 5, y + 5, 640, 555, INK);
@@ -55,12 +45,20 @@ static void draw(void)
     api->gui_rect(x + 592, y + 13, 34, 28, GOLD);
     api->gui_draw_text(x + 604, y + 20, "X", INK);
     api->gui_rect(x + 14, y + 58, 612, 378, WHITE);
-    for (uint32_t r = 0; r < ROWS && first + r < lines; r++) {
-        uint32_t pos = starts[(first + r) % ROWS];
-        uint32_t col = 0;
-        while (pos < length && text[pos] != '\n' && col < COLUMNS) line[col++] = text[pos++];
-        line[col] = '\0';
-        api->gui_draw_text(x + 20, y + 64 + (int32_t)r * 18, line, INK);
+    for (uint32_t i = 0; i <= length; i++) {
+        if (row >= first && row < first + ROWS) {
+            int32_t px = x + 20 + (int32_t)col * 12;
+            int32_t py = y + 64 + (int32_t)(row - first) * 18;
+            if (i < length && i >= begin && i < end) api->gui_rect(px, py, 12, 16, LIGHT_GREEN);
+            if (i < length && text[i] != '\n') {
+                char one[2] = {text[i], 0};
+                api->gui_draw_text(px, py, one, INK);
+            }
+            if (i == editor.cursor) api->gui_rect(px, py + 15, 10, 2, GREEN);
+        }
+        if (i == length) break;
+        if (text[i] == '\n') { row++; col = 0; }
+        else if (++col == COLUMNS) { row++; col = 0; }
     }
     api->gui_draw_text(x + 14, y + 450, readonly ? "READ ONLY" : (dirty ? "UNSAVED" : "SAVED"), GREEN);
     api->gui_draw_text(x + 14, y + 475, message, GREEN);
@@ -117,6 +115,10 @@ void app_main(const struct LxeApi *functions, const char *argument)
         readonly = 1;
         message = "RUN LEXT WITH A FILE NAME";
     }
+    text[length] = 0;
+    editor = (struct TextEdit){text, &length, LIMIT, length, length};
+    clipboard_available = api->http_get(0, 0, 0, 0) == NET_LOCATION_API &&
+        api->http_get_location(0, 0, 0, 0, 0, 1) == NET_EDIT_API;
     draw();
     for (;;) {
         int32_t key = api->gui_get_key();
@@ -141,16 +143,11 @@ void app_main(const struct LxeApi *functions, const char *argument)
                         message = "SAVED TO RAM DISK";
                     } else message = "SAVE FAILED - ORIGINAL PRESERVED";
                 }
-            } else if (!readonly && key == 8 && length != 0) {
-                length--;
-                dirty = 1;
-                message = "EDITING";
-            } else if (!readonly && (key == 10 || (key >= 32 && key <= 126))) {
-                if (length < LIMIT) {
-                    text[length++] = (char)key;
-                    dirty = 1;
-                    message = "EDITING";
-                } else message = "BUFFER FULL";
+            } else if (!readonly || (key != 8 && key != KEY_DELETE && key != KEY_CTRL_V && key != 10 && (key < 32 || key > 126))) {
+                int32_t changed = text_edit_key(&editor, key, COLUMNS,
+                    clipboard_available ? api->clipboard_set : 0,
+                    clipboard_available ? api->clipboard_get : 0);
+                if (changed == 2) { dirty = 1; message = "EDITING"; }
             }
             draw();
         }

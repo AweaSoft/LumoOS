@@ -1,5 +1,6 @@
 #include <stdint.h>
 #include "loader.h"
+#include "clipboard.h"
 #include "fs.h"
 #include "../apps/lunsole.h"
 #include "../gui/gui.h"
@@ -8,8 +9,10 @@
 extern void lxe_call(uint32_t address, const struct LxeApi *api, const char *argument);
 extern void fileman_builtin_main(const struct LxeApi *api, const char *argument);
 
+static uint8_t http_download_scratch[65536];
 static uint32_t program_depth;
-static int32_t program_spawn(const char *name, const char *argument);
+static uint8_t *browser_workspace(void) { return (uint8_t *)0x01E00000; }
+int32_t program_spawn(const char *name, const char *argument);
 
 static int32_t list_name(uint32_t index, char *name, uint32_t capacity)
 {
@@ -43,6 +46,12 @@ static int32_t list_entry(const char *path, uint32_t index, char *name, uint32_t
     return (int32_t)i;
 }
 
+static uint8_t *http_scratch(uint32_t *content_kind)
+{
+    if (content_kind) *content_kind = net_http_content_kind();
+    return http_download_scratch;
+}
+
 static const struct LxeApi program_api = {
     lunsole_program_write,
     gui_app_rect,
@@ -70,7 +79,21 @@ static const struct LxeApi program_api = {
     fs_rmdir,
     fs_move,
     fs_copy,
-    lunsole_run_script
+    lunsole_run_script,
+    net_http_get_location,
+    http_scratch,
+    clipboard_set,
+    clipboard_get,
+    fs_stat,
+    gui_clock_status,
+    gui_clock_alarm,
+    gui_clock_timer,
+    gui_clock_ack,
+    net_config_get,
+    net_config_set,
+    net_config_validate,
+    gui_screen_size,
+    browser_workspace
 };
 
 static uint32_t read_u32(const uint8_t *bytes)
@@ -138,7 +161,7 @@ static int32_t copy_name(char *destination, const char *source)
     return 0;
 }
 
-static int32_t program_spawn(const char *name, const char *argument)
+int32_t program_spawn(const char *name, const char *argument)
 {
     char name_copy[FS_PATH_MAX + 1];
     char argument_copy[FS_PATH_MAX + 1];

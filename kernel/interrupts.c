@@ -99,6 +99,11 @@ void interrupts_init(void)
     pic_remap();
 }
 
+uint8_t interrupts_keyboard_masked(void)
+{
+    return (inb(0x21) & 2U) != 0;
+}
+
 void interrupts_unmask_devices(void)
 {
     outb(0xA1, (uint8_t)(inb(0xA1) & (uint8_t)~(1U << 4)));

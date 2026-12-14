@@ -45,6 +45,7 @@ int32_t fs_mkdir(const char *path);
 int32_t fs_write(const char *path, const void *data, uint32_t size);
 int32_t fs_read(const char *path, void *buffer, uint32_t size);
 int32_t fs_read_at(const char *path, uint32_t offset, void *buffer, uint32_t size);
+int32_t fs_stat(const char *path, uint32_t *size, uint32_t *is_directory);
 int32_t fs_remove(const char *path);
 int32_t fs_rmdir(const char *path);
 int32_t fs_move(const char *source, const char *target);

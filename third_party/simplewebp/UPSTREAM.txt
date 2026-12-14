@@ -1,0 +1,4 @@
+simplewebp.h from https://github.com/MikuAuahDark/simplewebp
+main commit 2b1eb0bc747c3aa2e0a53f403f97651e431d19d2
+SHA256 f0931b3017d50d2f738e7d2143d4b19fa22f69be348138653c5b05736cc65b23
+License and patent notice in LICENSE.md and PATENTS.md.

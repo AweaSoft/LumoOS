@@ -8,6 +8,7 @@
 #include "../drivers/keyboard.h"
 #include "../drivers/e1000.h"
 #include "../gui/gui.h"
+#include "../net/net.h"
 
 static uint8_t splash_timer_failed;
 
@@ -27,6 +28,7 @@ void main(void)
     char character;
     uint32_t splash_start;
     uint8_t mouse_ready;
+    uint8_t keyboard_ready;
     int32_t snapshot_result;
     int32_t defaults_result;
 
@@ -37,7 +39,7 @@ void main(void)
     splash_start = timer_get_ticks();
     splash_wait(splash_start, 250);
 
-    keyboard_init();
+    keyboard_ready = keyboard_init();
     mouse_ready = mouse_init();
     if (e1000_init() == E1000_OK) interrupts_unmask_e1000(e1000_irq_line());
     interrupts_unmask_devices();
@@ -47,6 +49,7 @@ void main(void)
     fs_init();
     snapshot_result = snapshot_startup();
     defaults_result = system_files_init(snapshot_result);
+    net_config_load();
     gui_splash_progress(2);
     splash_wait(splash_start, 750);
 
@@ -57,6 +60,7 @@ void main(void)
     else if (snapshot_result == -2) lunsole_notify("Data image corrupt: savefs disabled");
     else lunsole_notify("Data image unavailable: savefs disabled");
     if (defaults_result < 0) lunsole_notify("Some defaults missing; check floppy");
+    if (!keyboard_ready) { gui_keyboard_error(); lunsole_notify("Keyboard init failed: check PS/2"); }
     if (!mouse_ready) gui_mouse_error();
     gui_splash_progress(3);
     splash_wait(splash_start, 1000);
@@ -65,6 +69,7 @@ void main(void)
     for (;;) {
         while (mouse_pop_event(&event)) gui_mouse_event(event.dx, event.dy, event.buttons);
         while (keyboard_pop_char(&character)) gui_key_event(character);
+        lunsole_keyboard_debug_service();
         gui_update(timer_get_ticks(), timer_get_seconds());
         __asm__ volatile ("hlt");
     }

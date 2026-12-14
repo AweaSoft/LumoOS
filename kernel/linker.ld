@@ -43,19 +43,9 @@ SECTIONS
         . += 0x10000;
     } :data
 
-    .lxe_overlay 0x01200000 (NOLOAD) :
-    {
-        . += 0x300000;
-    } :data
-
     .lxe_parent 0x01500000 (NOLOAD) :
     {
         . += 0x10000;
-    } :data
-
-    .lxe_parent_overlay 0x01600000 (NOLOAD) :
-    {
-        . += 0x300000;
     } :data
 
     .snapshot 0x01A00000 (NOLOAD) :
@@ -63,8 +53,19 @@ SECTIONS
         *(.snapshot)
     } :data
 
+    .browser_workspace 0x01E00000 (NOLOAD) : { . += 0x10000; } :data
+
+    .image_input 0x01F00000 (NOLOAD) : { . += 0x100000; } :data
+
+    .screen_frame 0x02000000 (NOLOAD) : { . += 0x400000; } :data
+    .screen_wallpaper 0x02400000 (NOLOAD) : { . += 0x400000; } :data
+    .lxe_overlay 0x02800000 (NOLOAD) : { . += 0x400000; } :data
+    .lxe_parent_overlay 0x02C00000 (NOLOAD) : { . += 0x400000; } :data
+
+    .image_codec 0x03000000 (NOLOAD) : { . += 0x1000000; } :data
+
     ASSERT(SIZEOF(.snapshot) <= 0x110000, "Snapshot buffer too large")
-    ASSERT(__kernel_file_end <= 0x1F000, "Kernel file exceeds 120 loaded sectors")
+    ASSERT(__kernel_file_end <= 0x30000, "Kernel file exceeds 256 loaded sectors or overlaps DMA")
     ASSERT(SIZEOF(.dma_buffer) <= 0x10000, "DMA buffer exceeds reserved region")
     ASSERT(SIZEOF(.floppy_buffer) <= 0x100000, "Floppy buffer exceeds reserved memory")
     ASSERT(SIZEOF(.fs_pool) <= 0x100000, "File pool exceeds reserved memory")

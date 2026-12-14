@@ -30,6 +30,18 @@ static int window_close_hit(const struct AppWindow *window, int32_t x, int32_t y
                          window->close_width, window->close_height);
 }
 
+static void window_screen_size(const struct LxeApi *api, uint32_t *width, uint32_t *height)
+{
+    *width = 1024; *height = 768;
+    if (api && api->http_get && api->http_get(0, 0, 0, 0) == NET_LOCATION_API &&
+        api->http_get_location(0, 0, 0, 0, 0, 5) == NET_SCREEN_SIZE_API) {
+        uint32_t w = 0, h = 0;
+        if (api->gui_screen_size(&w, &h) == 0 && w >= 320 && w <= 1280 && h >= 200 && h <= 768) {
+            *width = w; *height = h;
+        }
+    }
+}
+
 static int window_mouse(struct AppWindow *window, const struct LxeApi *api, int32_t x, int32_t y, uint32_t buttons)
 {
     uint8_t left = (buttons & 1U) != 0;
@@ -38,8 +50,13 @@ static int window_mouse(struct AppWindow *window, const struct LxeApi *api, int3
     if (window->is_dragging && was_left) {
         int32_t new_x = x - window->drag_offset_x;
         int32_t new_y = y - window->drag_offset_y;
-        int32_t max_x = 1024 - window->width - 5;
-        int32_t max_y = 718 - window->height - 5;
+        uint32_t width, height;
+        int32_t max_x, max_y;
+        window_screen_size(api, &width, &height);
+        max_x = (int32_t)width - window->width - 5;
+        max_y = (int32_t)height - 50 - window->height - 5;
+        if (max_x < 0) max_x = 0;
+        if (max_y < 40) max_y = 40;
         if (new_x < 0) new_x = 0;
         if (new_x > max_x) new_x = max_x;
         if (new_y < 40) new_y = 40;

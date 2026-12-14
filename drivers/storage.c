@@ -14,6 +14,7 @@
 #define IMAGE_SECTORS 4105U
 
 static uint8_t ready;
+static uint32_t device_sectors;
 static uint16_t identify[256];
 static uint16_t sector_buffer[256];
 
@@ -63,7 +64,7 @@ static int wait_status(uint8_t require_drq)
 
 static int command(uint32_t lba, uint8_t opcode)
 {
-    if (lba >= IMAGE_SECTORS) return -1;
+    if (lba > IMAGE_SECTORS || lba >= device_sectors) return -1;
     outb(ATA_DRIVE, (uint8_t)(0xF0U | (lba >> 24)));
     delay_400ns();
     if (wait_status(0)) return -1;
@@ -118,6 +119,7 @@ int32_t storage_init(void)
     const uint8_t *bytes = (const uint8_t *)sector_buffer;
     uint32_t sectors;
     ready = 0;
+    device_sectors = 0;
     outb(ATA_DRIVE, 0xB0);
     delay_400ns();
     outb(ATA_COUNT, 0);
@@ -131,10 +133,39 @@ int32_t storage_init(void)
     if (!(identify[49] & (1U << 9))) return -1;
     sectors = (uint32_t)identify[60] | ((uint32_t)identify[61] << 16);
     if (sectors < IMAGE_SECTORS) return -1;
+    device_sectors = sectors;
     ready = 1;
     if (storage_read(0, sector_buffer)) { ready = 0; return -1; }
     for (uint32_t i = 0; i < sizeof(signature); i++) {
         if (bytes[i] != signature[i]) { ready = 0; return -1; }
     }
+    return 0;
+}
+
+static int32_t resolution_read(uint8_t *mode, uint8_t data[512])
+{
+    static const uint8_t magic[8] = {'L','U','M','O','R','E','S','1'};
+    uint8_t blank = 1;
+    if (!mode || storage_read(IMAGE_SECTORS, data) != 0) return -1;
+    for (uint32_t i = 0; i < 512; i++) if (data[i]) blank = 0;
+    if (blank) { *mode = 0; return 0; }
+    for (uint32_t i = 0; i < 8; i++) if (data[i] != magic[i]) return -1;
+    if (data[8] > 1 || data[9] != (uint8_t)(data[8] ^ 0xFFU)) return -1;
+    for (uint32_t i = 10; i < 512; i++) if (data[i]) return -1;
+    *mode = data[8]; return 0;
+}
+int32_t storage_resolution_get(uint8_t *mode)
+{
+    uint8_t data[512];
+    return resolution_read(mode, data);
+}
+int32_t storage_resolution_set(uint8_t mode)
+{
+    uint8_t data[512], old;
+    if (mode > 1 || resolution_read(&old, data) != 0) return -1;
+    data[0]='L';data[1]='U';data[2]='M';data[3]='O';
+    data[4]='R';data[5]='E';data[6]='S';data[7]='1';
+    data[8]=mode;data[9]=(uint8_t)(mode ^ 0xFFU);
+    if (storage_write(IMAGE_SECTORS, data) != 0 || storage_flush() != 0) return -1;
     return 0;
 }

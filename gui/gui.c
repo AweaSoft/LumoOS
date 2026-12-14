@@ -1,6 +1,7 @@
 #include <stdint.h>
 #include "gui.h"
 #include "font.h"
+#include "clock_display.h"
 #include "window_manager.h"
 #include "wallpaper.h"
 #include "../kernel/system_files.h"
@@ -8,46 +9,66 @@
 #include "../drivers/mouse.h"
 #include "../drivers/keyboard.h"
 #include "../drivers/timer.h"
+#include "../drivers/storage.h"
+#include "../drivers/e1000.h"
 #include "../kernel/loader.h"
 #include "../kernel/fs.h"
+#include "../kernel/interrupts.h"
 
-#define WIDTH 1024
-#define HEIGHT 768
-#define FRAME_PIXELS (WIDTH * HEIGHT)
-#define TASKBAR_Y 718
+#define WIDTH screen_width
+#define HEIGHT screen_height
+#define FRAME_PIXELS ((uint32_t)WIDTH * (uint32_t)HEIGHT)
+#define TASKBAR_Y (HEIGHT - 50)
+#define TASK_BUTTON_Y (TASKBAR_Y + 9)
+#define TASK_TEXT_Y (TASKBAR_Y + 17)
+#define NET_X (WIDTH - 118)
+#define CLOCK_X (WIDTH - 86)
+#define ALARM_X (WIDTH - 362)
 #define WINDOW_WIDTH 600
 #define WINDOW_HEIGHT 400
 #define CURSOR_RADIUS 3
 #define MAX_DIRTY 24
 #define APP_TOP 40
 #define MENU_X 16
-#define MENU_Y 438
+#define MENU_Y (TASKBAR_Y - 280)
 #define MENU_WIDTH 258
 #define MENU_HEIGHT 280
-#define MENU_ROW_Y 462
+#define MENU_ROW_Y (MENU_Y + 24)
 #define MENU_ROW_HEIGHT 44
 #define MENU_ROW_STEP 50
 #define APP_TRANSPARENT 0xFF000000U
 
 #define INK 0x00132218U
-#define DEEP_GREEN 0x0011261CU
-#define GREEN 0x002B5735U
+#define DEEP_GREEN (theme_dark[theme_choice])
+#define GREEN (theme_mid[theme_choice])
 #define CREAM 0x00F5F5DEU
 #define LIGHT_GREEN 0x00BDD9A9U
-#define GOLD 0x00FFD700U
+#define GOLD (theme_accent[theme_choice])
 #define WHITE 0x00FFFDF0U
 #define RED 0x00D54C3EU
+
+static int32_t screen_width = 1024;
+static int32_t screen_height = 768;
+static uint8_t theme_choice;
+static const uint32_t theme_dark[3] = {0x0011261CU, 0x00112649U, 0x0030183CU};
+static const uint32_t theme_mid[3] = {0x002B5735U, 0x002F5988U, 0x00613E72U};
+static const uint32_t theme_accent[3] = {0x00FFD700U, 0x008CD8FFU, 0x00FFB9DEU};
 
 struct video_info {
     uint32_t address;
     uint32_t pitch;
+    uint8_t wide;
 };
 
-static uint32_t *const frame = (uint32_t *)0x00100000;
-static uint32_t *const wallpaper = (uint32_t *)0x00400000;
-static uint32_t *const app_layer = (uint32_t *)0x01200000;
+static uint32_t *const frame = (uint32_t *)0x02000000;
+static uint32_t *const wallpaper = (uint32_t *)0x02400000;
+static uint32_t *const app_layer = (uint32_t *)0x02800000;
 static volatile uint8_t *video;
 static uint32_t video_pitch;
+static uint8_t video_wide;
+static uint8_t resolution_choice;
+static uint8_t resolution_available;
+static const char *resolution_status;
 static int32_t cursor_x;
 static int32_t cursor_y;
 static struct WindowManager native_wm;
@@ -60,8 +81,14 @@ static uint8_t previous_buttons;
 static uint8_t menu_open;
 static uint8_t dragging;
 static uint8_t mouse_failed;
+static uint8_t keyboard_failed;
 static uint8_t wallpaper_choice;
 static uint32_t custom_wallpaper;
+static uint32_t clock_display_offset;
+static struct AlarmState alarm_state;
+static uint32_t shown_alarm_flags;
+static uint32_t alarm_offset;
+static uint8_t speaker_enabled;
 static uint8_t last_icon;
 static uint8_t icon_click_valid;
 static uint32_t icon_click_tick;
@@ -76,7 +103,13 @@ static struct rectangle dirty_rects[MAX_DIRTY];
 static uint32_t dirty_count;
 static struct rectangle clip;
 static uint32_t shown_minute;
+static uint32_t network_checked_tick;
+static uint8_t network_link;
+static uint8_t network_known;
+static uint32_t shown_keyboard_irq;
+static uint32_t shown_keyboard_drop;
 static uint8_t app_active;
+static uint8_t native_over_app;
 static uint8_t app_layer_ready;
 static uint8_t app_has_pixels;
 static uint8_t app_exit_requested;
@@ -279,6 +312,7 @@ static void app_mark(struct rectangle rect)
 void gui_app_begin(void)
 {
     app_active = 1;
+    native_over_app = 0;
     app_layer_ready = 0;
     app_has_pixels = 0;
     app_exit_requested = 0;
@@ -288,7 +322,7 @@ void gui_app_begin(void)
     app_mouse_head = 0;
     app_mouse_tail = 0;
     dragging = 0;
-    invalidate(160, 727, 310, 32);
+    invalidate(160, TASK_BUTTON_Y, 310, 32);
 }
 
 void gui_app_end(void)
@@ -297,10 +331,12 @@ void gui_app_end(void)
         invalidate(app_bounds.left, app_bounds.top, app_bounds.right - app_bounds.left, app_bounds.bottom - app_bounds.top);
     }
     app_active = 0;
+    native_over_app = 0;
+    if (menu_open) { menu_open = 0; invalidate(MENU_X, MENU_Y, MENU_WIDTH, MENU_HEIGHT); }
     app_layer_ready = 0;
     app_has_pixels = 0;
     app_exit_requested = 0;
-    invalidate(160, 727, 310, 32);
+    invalidate(160, TASK_BUTTON_Y, 310, 32);
 }
 
 void gui_app_rect(int32_t x, int32_t y, int32_t width, int32_t height, uint32_t color)
@@ -401,7 +437,7 @@ static void draw_wallpaper(void)
         uint32_t blue = 35U + (uint32_t)y * 13U / HEIGHT;
         gui_rect(0, y, WIDTH, 1, (red << 16) | (green << 8) | blue);
     }
-    if (wallpaper_choice == 0) draw_lemon(312, 155, 5);
+    if (wallpaper_choice == 0) draw_lemon((WIDTH - 400) / 2, 155, 5);
     {
         static const char *const labels[] = { "FileMan", "Lext", "Mines", "LumTab" };
         static const char *const marks[] = { "F", "E", "M", "T" };
@@ -417,10 +453,10 @@ static void draw_wallpaper(void)
     gui_rect(0, 38, WIDTH, 2, GOLD);
     gui_rect(0, TASKBAR_Y, WIDTH, 50, DEEP_GREEN);
     gui_rect(0, TASKBAR_Y, WIDTH, 2, GOLD);
-    gui_rect(16, 727, 128, 32, INK);
-    gui_rect(18, 727, 124, 30, GOLD);
-    gui_draw_text(56, 735, "LUMO", DEEP_GREEN);
-    draw_small_text(858, 740, "LuCore v0.1", LIGHT_GREEN);
+    gui_rect(16, TASK_BUTTON_Y, 128, 32, INK);
+    gui_rect(18, TASK_BUTTON_Y, 124, 30, GOLD);
+    gui_draw_text(56, TASK_TEXT_Y, "LUMO", DEEP_GREEN);
+    draw_small_text(WIDTH - 194, TASKBAR_Y + 22, "LuCore v0.1", LIGHT_GREEN);
 }
 
 static void restore_background(struct rectangle rect)
@@ -459,9 +495,13 @@ static void splash_title(int32_t x, int32_t y, const char *text)
 void gui_splash_begin(void)
 {
     const volatile struct video_info *info = (const volatile struct video_info *)0x6800;
-    struct rectangle screen = {0, 0, WIDTH, HEIGHT};
+    struct rectangle screen;
     video = (volatile uint8_t *)(uintptr_t)info->address;
     video_pitch = info->pitch;
+    video_wide = info->wide == 1;
+    screen_width = video_wide ? 1280 : 1024;
+    screen_height = video_wide ? 720 : 768;
+    screen = (struct rectangle){0, 0, WIDTH, HEIGHT};
     clip = screen;
     gui_rect(0, 0, WIDTH, HEIGHT, DEEP_GREEN);
     draw_lemon((WIDTH - 400) / 2, (HEIGHT - 400) / 2, 5);
@@ -519,24 +559,72 @@ static void draw_cursor(void)
     }
 }
 
+static void speaker(uint8_t on)
+{
+    uint8_t value;
+    if (speaker_enabled == on) return;
+    if (on) {
+        __asm__ volatile ("outb %0, %1" : : "a"((uint8_t)0xB6), "Nd"((uint16_t)0x43));
+        __asm__ volatile ("outb %0, %1" : : "a"((uint8_t)(1193U & 255U)), "Nd"((uint16_t)0x42));
+        __asm__ volatile ("outb %0, %1" : : "a"((uint8_t)(1193U >> 8)), "Nd"((uint16_t)0x42));
+    }
+    __asm__ volatile ("inb %1, %0" : "=a"(value) : "Nd"((uint16_t)0x61));
+    value = on ? (uint8_t)(value | 3U) : (uint8_t)(value & ~3U);
+    __asm__ volatile ("outb %0, %1" : : "a"(value), "Nd"((uint16_t)0x61));
+    speaker_enabled = on;
+}
+
+int32_t gui_screen_size(uint32_t *width, uint32_t *height)
+{
+    if (!width || !height) return -1;
+    *width = (uint32_t)WIDTH;
+    *height = (uint32_t)HEIGHT;
+    return 0;
+}
+
+int32_t gui_clock_status(struct ClockStatus *out)
+{
+    if (!out) return -1;
+    alarms_status(&alarm_state, timer_get_ticks(), display_clock_seconds(timer_get_seconds(), clock_display_offset), out);
+    return 0;
+}
+int32_t gui_clock_alarm(uint32_t target)
+{
+    alarm_offset = clock_display_offset;
+    return alarms_set_alarm(&alarm_state, target, display_clock_seconds(timer_get_seconds(), clock_display_offset), timer_get_ticks());
+}
+int32_t gui_clock_timer(uint32_t seconds)
+{
+    return alarms_set_timer(&alarm_state, seconds, timer_get_ticks());
+}
+void gui_clock_ack(uint32_t flags)
+{
+    alarms_ack(&alarm_state, flags);
+}
+
+static void draw_network_icon(void)
+{
+    uint32_t color = network_known && network_link ? LIGHT_GREEN : RED;
+    gui_rect(NET_X, TASKBAR_Y + 18, 18, 12, color);
+    gui_rect(NET_X + 2, TASKBAR_Y + 20, 14, 8, DEEP_GREEN);
+    gui_rect(NET_X + 7, TASKBAR_Y + 30, 4, 3, color);
+    gui_rect(NET_X + 4, TASKBAR_Y + 33, 10, 2, color);
+    if (!network_known || !network_link) {
+        for (int32_t i = 0; i < 14; i++) gui_rect(NET_X + 1 + i, TASKBAR_Y + 33 - i, 2, 2, RED);
+    }
+}
+
 static void draw_clock(uint32_t seconds)
 {
-    uint32_t hours = (seconds / 3600) % 24;
-    uint32_t minutes = (seconds / 60) % 60;
     char clock[6];
-    clock[0] = (char)('0' + hours / 10);
-    clock[1] = (char)('0' + hours % 10);
-    clock[2] = ':';
-    clock[3] = (char)('0' + minutes / 10);
-    clock[4] = (char)('0' + minutes % 10);
-    clock[5] = '\0';
-    gui_draw_text(938, 735, clock, WHITE);
+    display_clock_format(display_clock_seconds(seconds, clock_display_offset), clock);
+    gui_draw_text(CLOCK_X, TASK_TEXT_Y, clock, WHITE);
 }
 
 static void draw_menu(void)
 {
     static const char *const labels[5] = { "Lunsole", "Lext", "FileMan", "Settings", "Shutdown" };
-    static const uint32_t colors[5] = { GOLD, 0x00E0A644U, 0x0066A778U, 0x007C9EB2U, 0x00D56B55U };
+    static const uint32_t colors[5] = { 0x00FFD700U, 0x00E0A644U, 0x0066A778U, 0x007C9EB2U, 0x00D56B55U };
     gui_rect(MENU_X, MENU_Y, MENU_WIDTH, MENU_HEIGHT, INK);
     gui_rect(MENU_X + 2, MENU_Y + 2, MENU_WIDTH - 4, MENU_HEIGHT - 4, CREAM);
     gui_rect(MENU_X + 6, MENU_Y + 6, MENU_WIDTH - 12, 20, GREEN);
@@ -548,6 +636,22 @@ static void draw_menu(void)
         gui_rect(34, y + 12, 20, 20, colors[i]);
         gui_draw_text(68, y + 15, labels[i], DEEP_GREEN);
     }
+}
+
+static void draw_keyboard_status(int32_t x, int32_t y)
+{
+    const char *labels[] = {"IRQ ", " DROP ", " INIT ", " MASK "};
+    uint32_t values[] = {keyboard_irq_count(), keyboard_drop_count(), keyboard_init_stage(), interrupts_keyboard_masked()};
+    char text[64], digits[11];
+    uint32_t pos = 0;
+    for (uint32_t i = 0; i < 4; i++) {
+        uint32_t n = values[i], count = 0;
+        for (uint32_t j = 0; labels[i][j]; j++) text[pos++] = labels[i][j];
+        do { digits[count++] = (char)('0' + n % 10); n /= 10; } while (n);
+        while (count) text[pos++] = digits[--count];
+    }
+    text[pos] = 0;
+    gui_draw_text(x, y, text, GREEN);
 }
 
 static void draw_window(const struct WmWindow *window)
@@ -568,7 +672,7 @@ static void draw_window(const struct WmWindow *window)
         lunsole_draw(window_x + 22, window_y + 56);
     } else {
         static const char *const names[] = { "DARK GREEN", "BLUE", "BLACK", "LEMON PATTERN" };
-        static const uint32_t colors[] = { 0x000C3923U, 0x00122F49U, 0x00090C0AU, GOLD };
+        static const uint32_t colors[] = { 0x000C3923U, 0x00122F49U, 0x00090C0AU, 0x00FFD700U };
         gui_draw_text(window_x + 22, window_y + 62, "WALLPAPER", GREEN);
         for (uint32_t i = 0; i < 4; i++) {
             int32_t y = window_y + 100 + (int32_t)i * 58;
@@ -577,14 +681,45 @@ static void draw_window(const struct WmWindow *window)
             gui_draw_text(window_x + 72, y + 15, names[i], INK);
             if (i == wallpaper_choice) gui_draw_text(window_x + 360, y + 15, "*", GREEN);
         }
+        char clock[6];
+        display_clock_format(display_clock_seconds(timer_get_seconds(), clock_display_offset), clock);
+        gui_draw_text(window_x + 446, window_y + 62, "CLOCK", GREEN);
+        gui_draw_text(window_x + 446, window_y + 86, clock, INK);
+        gui_rect(window_x + 446, window_y + 112, 50, 32, LIGHT_GREEN);
+        gui_rect(window_x + 514, window_y + 112, 50, 32, LIGHT_GREEN);
+        gui_draw_text(window_x + 452, window_y + 121, "H-", INK);
+        gui_draw_text(window_x + 520, window_y + 121, "H+", INK);
+        gui_rect(window_x + 446, window_y + 158, 50, 32, LIGHT_GREEN);
+        gui_rect(window_x + 514, window_y + 158, 50, 32, LIGHT_GREEN);
+        gui_draw_text(window_x + 452, window_y + 167, "M-", INK);
+        gui_draw_text(window_x + 520, window_y + 167, "M+", INK);
+        gui_rect(window_x + 446, window_y + 204, 118, 32, LIGHT_GREEN);
+        gui_draw_text(window_x + 454, window_y + 213, "RESET", INK);
+        gui_draw_text(window_x + 446, window_y + 253, "THEME", GREEN);
+        for (uint32_t i = 0; i < 3; i++) {
+            int32_t tx = window_x + 446 + (int32_t)i * 40;
+            gui_rect(tx, window_y + 280, 32, 32, theme_accent[i]);
+            if (i == theme_choice) gui_draw_text(tx + 9, window_y + 289, "*", INK);
+        }
+        gui_rect(window_x + 22, window_y + 334, 148, 32, LIGHT_GREEN);
+        gui_draw_text(window_x + 28, window_y + 342, keyboard_debug_enabled() ? "KBD ON" : "KBD OFF", INK);
+        gui_rect(window_x + 176, window_y + 334, 164, 32, LIGHT_GREEN);
+        gui_draw_text(window_x + 182, window_y + 342, resolution_choice ? "1280x720" : "1024x768", INK);
+        gui_rect(window_x + 350, window_y + 334, 220, 32, LIGHT_GREEN);
+        gui_draw_text(window_x + 357, window_y + 342, "WIRED NETWORK", INK);
+        if (resolution_status) gui_draw_text(window_x + 22, window_y + 377, resolution_status, GREEN);
+        else draw_keyboard_status(window_x + 22, window_y + 377);
     }
 }
 
 static void render_rect(struct rectangle rect, uint32_t seconds)
 {
     struct rectangle menu_bounds = { MENU_X, MENU_Y, MENU_X + MENU_WIDTH, MENU_Y + MENU_HEIGHT };
-    struct rectangle clock_bounds = { 938, 735, 998, 749 };
+    struct rectangle clock_bounds = { CLOCK_X, TASK_TEXT_Y, CLOCK_X + 60, TASK_TEXT_Y + 14 };
+    struct rectangle network_bounds = { NET_X, TASKBAR_Y + 18, NET_X + 18, TASKBAR_Y + 35 };
+    struct rectangle alarm_bounds = { ALARM_X, TASK_BUTTON_Y, ALARM_X + 232, TASK_BUTTON_Y + 32 };
     struct rectangle error_bounds = { 24, 52, 156, 66 };
+    struct rectangle key_error_bounds = { 24, 70, 200, 84 };
     struct rectangle cursor_bounds = { cursor_x - CURSOR_RADIUS, cursor_y - CURSOR_RADIUS, cursor_x + CURSOR_RADIUS + 1, cursor_y + CURSOR_RADIUS + 1 };
     clip = rect;
     restore_background(rect);
@@ -593,18 +728,28 @@ static void render_rect(struct rectangle rect, uint32_t seconds)
         struct rectangle bounds = { window->x, window->y, window->x + window->width + 5, window->y + window->height + 5 };
         if (!window->minimized && intersects(rect, bounds)) draw_window(window);
     }
-    if (menu_open && intersects(rect, menu_bounds)) draw_menu();
     if (mouse_failed && intersects(rect, error_bounds)) gui_draw_text(24, 52, "Mouse error", RED);
+    if (keyboard_failed && intersects(rect, key_error_bounds)) gui_draw_text(24, 70, "Keyboard error", RED);
     if (app_active && app_layer_ready) draw_app_layer(rect);
+    if (app_active && native_over_app) {
+        const struct WmWindow *window = wm_get(&native_wm, native_wm.focused);
+        if (window && !window->minimized) draw_window(window);
+    }
+    if (menu_open && intersects(rect, menu_bounds)) draw_menu();
     for (uint32_t i = 0; i < 2; i++) {
         WmHandle handle = i ? settings_window : console_window;
         const struct WmWindow *window = wm_get(&native_wm, handle);
         int32_t x = 160 + (int32_t)i * 160;
         if (!window || app_active) continue;
-        gui_rect(x, 727, 150, 32, window->handle == native_wm.focused && !window->minimized ? GOLD : GREEN);
-        gui_draw_text(x + 8, 736, i ? "Settings" : "Lunsole", window->handle == native_wm.focused && !window->minimized ? INK : WHITE);
+        gui_rect(x, TASK_BUTTON_Y, 150, 32, window->handle == native_wm.focused && !window->minimized ? GOLD : GREEN);
+        gui_draw_text(x + 8, TASKBAR_Y + 18, i ? "Settings" : "Lunsole", window->handle == native_wm.focused && !window->minimized ? INK : WHITE);
+    }
+    if ((alarm_state.flags & (CLOCK_ALARM_RING | CLOCK_TIMER_RING)) && intersects(rect, alarm_bounds)) {
+        gui_rect(ALARM_X, TASK_BUTTON_Y, 232, 32, GOLD);
+        gui_draw_text(ALARM_X + 6, TASKBAR_Y + 18, "ALERT - CLICK", INK);
     }
     if (intersects(rect, clock_bounds)) draw_clock(seconds);
+    if (intersects(rect, network_bounds)) draw_network_icon();
     if (intersects(rect, cursor_bounds)) draw_cursor();
     present_rect(rect);
 }
@@ -614,6 +759,11 @@ void gui_init(void)
     const volatile struct video_info *info = (const volatile struct video_info *)0x6800;
     video = (volatile uint8_t *)(uintptr_t)info->address;
     video_pitch = info->pitch;
+    video_wide = info->wide == 1;
+    resolution_choice = video_wide;
+    resolution_available = storage_resolution_get(&resolution_choice) == 0;
+    resolution_status = !resolution_available ? "MODE LOCKED - OLD DATA IMAGE OR RESERVED SECTOR" :
+        (resolution_choice && !video_wide ? "1280x720 UNAVAILABLE - USING 1024x768" : 0);
     cursor_x = WIDTH / 2;
     cursor_y = HEIGHT / 2;
     wm_init(&native_wm);
@@ -624,7 +774,17 @@ void gui_init(void)
     menu_open = 0;
     dragging = 0;
     mouse_failed = 0;
+    keyboard_failed = 0;
     wallpaper_choice = system_wallpaper(&custom_wallpaper) ? 4 : 0;
+    theme_choice = 0;
+    {
+        uint8_t saved_wallpaper, saved_theme;
+        if (system_desktop_load(&saved_wallpaper, &saved_theme) == FS_OK) {
+            if (saved_wallpaper != 4 || system_wallpaper(&custom_wallpaper)) wallpaper_choice = saved_wallpaper;
+            theme_choice = saved_theme;
+        }
+    }
+    clock_display_offset = DISPLAY_CLOCK_DEFAULT_OFFSET;
     icon_click_valid = 0;
     app_active = 0;
     app_layer_ready = 0;
@@ -632,6 +792,11 @@ void gui_init(void)
     app_exit_requested = 0;
     dirty_count = 0;
     shown_minute = 0xFFFFFFFFU;
+    network_known = 0;
+    network_link = 0;
+    network_checked_tick = 0;
+    shown_keyboard_irq = 0xFFFFFFFFU;
+    shown_keyboard_drop = 0xFFFFFFFFU;
     clip.left = 0;
     clip.top = 0;
     clip.right = WIDTH;
@@ -646,6 +811,12 @@ void gui_mouse_error(void)
 {
     mouse_failed = 1;
     invalidate(24, 52, 132, 14);
+}
+
+void gui_keyboard_error(void)
+{
+    keyboard_failed = 1;
+    invalidate(24, 70, 176, 14);
 }
 
 void gui_invalidate_console(void)
@@ -702,6 +873,7 @@ static const char *menu_program(const char *name)
 
 static void menu_error(const char *message)
 {
+    if (app_active) native_over_app = 1;
     open_system_window(1);
     lunsole_notify(message);
     invalidate_window(console_window);
@@ -713,7 +885,10 @@ static void menu_launch(uint32_t item)
     int32_t result;
     uint8_t created = 0;
     if (item == 2) {
-        if (program_run_builtin_fileman() != LXE_OK) menu_error("Error: cannot start FileMan");
+        if (app_active) {
+            program = menu_program("fileman.lxe");
+            if (!program || program_spawn(program, 0) != LXE_OK) menu_error("Error: cannot start FileMan");
+        } else if (program_run_builtin_fileman() != LXE_OK) menu_error("Error: cannot start FileMan");
         return;
     }
     program = menu_program("lext.lxe");
@@ -727,7 +902,7 @@ static void menu_launch(uint32_t item)
         menu_error("Error: cannot create untitled.txt");
         return;
     }
-    result = program_run_with_argument(program, "untitled.txt");
+    result = app_active ? program_spawn(program, "untitled.txt") : program_run_with_argument(program, "untitled.txt");
     if (result != LXE_OK && created) fs_remove("untitled.txt");
     if (result != LXE_OK) menu_error("Error: could not run LXE");
 }
@@ -787,8 +962,9 @@ void gui_mouse_event(int32_t dx, int32_t dy, uint8_t buttons)
         invalidate_cursor(old_x, old_y);
         invalidate_cursor(cursor_x, cursor_y);
     }
-    if (app_active) {
-        uint8_t next = (uint8_t)((app_mouse_head + 1) & 127);
+    if (app_active && !native_over_app && !menu_open) {
+        uint8_t next;
+        next = (uint8_t)((app_mouse_head + 1) & 127);
         if (next == app_mouse_tail) app_mouse_tail = (uint8_t)((app_mouse_tail + 1) & 127);
         app_mouse_events[app_mouse_head].x = cursor_x;
         app_mouse_events[app_mouse_head].y = cursor_y;
@@ -822,7 +998,10 @@ void gui_mouse_event(int32_t dx, int32_t dy, uint8_t buttons)
     }
     if (!left) { dragging = 0; dragging_window = WM_NONE; }
     if (left && !was_left) {
-        if (inside(cursor_x, cursor_y, 16, 727, 128, 32)) {
+        if ((alarm_state.flags & (CLOCK_ALARM_RING | CLOCK_TIMER_RING)) && inside(cursor_x, cursor_y, ALARM_X, TASK_BUTTON_Y, 232, 32)) {
+            gui_clock_ack(CLOCK_ALARM_RING | CLOCK_TIMER_RING);
+            invalidate(ALARM_X, TASK_BUTTON_Y, 232, 32);
+        } else if (inside(cursor_x, cursor_y, 16, TASK_BUTTON_Y, 128, 32)) {
             menu_open ^= 1;
             invalidate(MENU_X, MENU_Y, MENU_WIDTH, MENU_HEIGHT);
         } else if (menu_open) {
@@ -835,14 +1014,16 @@ void gui_mouse_event(int32_t dx, int32_t dy, uint8_t buttons)
             menu_open = 0;
             invalidate(MENU_X, MENU_Y, MENU_WIDTH, MENU_HEIGHT);
             if (item == 0 || item == 3) {
+                if (app_active) native_over_app = 1;
                 open_system_window(item == 0 ? 1 : 2);
             } else if (item == 1 || item == 2) {
                 previous_buttons = buttons;
                 gui_update(timer_get_ticks(), timer_get_seconds());
+                native_over_app = 0;
                 menu_launch((uint32_t)item);
                 return;
             } else if (item == 4) shutdown();
-        } else if (inside(cursor_x, cursor_y, 160, 727, 310, 32)) {
+        } else if (inside(cursor_x, cursor_y, 160, TASK_BUTTON_Y, 310, 32)) {
             uint32_t index = (uint32_t)(cursor_x - 160) / 160;
             WmHandle handle = index == 0 ? console_window : settings_window;
             if (wm_get(&native_wm, handle)) {
@@ -859,6 +1040,7 @@ void gui_mouse_event(int32_t dx, int32_t dy, uint8_t buttons)
                 invalidate_windows();
                 if (inside(cursor_x, cursor_y, wx + WINDOW_WIDTH - 34, wy + 9, 24, 24)) {
                     wm_close(&native_wm, hit);
+                    if (app_active) native_over_app = 0;
                     if (hit == console_window) console_window = WM_NONE;
                     if (hit == settings_window) settings_window = WM_NONE;
                     invalidate_windows();
@@ -872,9 +1054,52 @@ void gui_mouse_event(int32_t dx, int32_t dy, uint8_t buttons)
                     drag_dy = cursor_y - wy;
                 } else if (hit == settings_window && inside(cursor_x, cursor_y, wx + 22, wy + 100, 410, 218)) {
                     int32_t relative = cursor_y - (wy + 100);
-                    if (relative % 58 < 44) select_wallpaper((uint8_t)(relative / 58));
+                    if (relative % 58 < 44) {
+                        select_wallpaper((uint8_t)(relative / 58));
+                        lunsole_notify(system_desktop_save(wallpaper_choice, theme_choice) == FS_OK ? "Desktop changed: use savefs" : "Desktop changed for session only");
+                    }
+                } else if (hit == settings_window && inside(cursor_x, cursor_y, wx + 446, wy + 112, 50, 32)) {
+                    clock_display_offset = display_clock_adjust(clock_display_offset, -60);
+                    invalidate(CLOCK_X, TASK_TEXT_Y, 60, 14);
+                } else if (hit == settings_window && inside(cursor_x, cursor_y, wx + 514, wy + 112, 50, 32)) {
+                    clock_display_offset = display_clock_adjust(clock_display_offset, 60);
+                    invalidate(CLOCK_X, TASK_TEXT_Y, 60, 14);
+                } else if (hit == settings_window && inside(cursor_x, cursor_y, wx + 446, wy + 158, 50, 32)) {
+                    clock_display_offset = display_clock_adjust(clock_display_offset, -1);
+                    invalidate(CLOCK_X, TASK_TEXT_Y, 60, 14);
+                } else if (hit == settings_window && inside(cursor_x, cursor_y, wx + 514, wy + 158, 50, 32)) {
+                    clock_display_offset = display_clock_adjust(clock_display_offset, 1);
+                    invalidate(CLOCK_X, TASK_TEXT_Y, 60, 14);
+                } else if (hit == settings_window && inside(cursor_x, cursor_y, wx + 446, wy + 204, 118, 32)) {
+                    clock_display_offset = DISPLAY_CLOCK_DEFAULT_OFFSET;
+                    invalidate(CLOCK_X, TASK_TEXT_Y, 60, 14);
+                } else if (hit == settings_window && inside(cursor_x, cursor_y, wx + 446, wy + 280, 112, 32)) {
+                    uint32_t choice = (uint32_t)(cursor_x - (wx + 446)) / 40U;
+                    if (choice < 3 && (cursor_x - (wx + 446)) % 40 < 32) {
+                        theme_choice = (uint8_t)choice;
+                        select_wallpaper(wallpaper_choice);
+                        lunsole_notify(system_desktop_save(wallpaper_choice, theme_choice) == FS_OK ? "Desktop changed: use savefs" : "Desktop changed for session only");
+                    }
+                } else if (hit == settings_window && inside(cursor_x, cursor_y, wx + 350, wy + 334, 220, 32)) {
+                    const char *program = menu_program("netcfg.lxe");
+                    if (!program) menu_error("Error: File not found: netcfg.lxe");
+                    else {
+                        previous_buttons = buttons;
+                        gui_update(timer_get_ticks(), timer_get_seconds());
+                        if (program_run(program) != LXE_OK) menu_error("Error: cannot start network settings");
+                        return;
+                    }
+                } else if (hit == settings_window && inside(cursor_x, cursor_y, wx + 176, wy + 334, 164, 32)) {
+                    uint8_t next = (uint8_t)(resolution_choice ^ 1U);
+                    if (!resolution_available || storage_resolution_set(next) != 0) resolution_status = "MODE NOT SAVED - DATA IMAGE TOO OLD/IN USE";
+                    else { resolution_choice = next; resolution_status = "MODE SAVED - REBOOT TO APPLY"; }
+                    invalidate_window(settings_window);
+                } else if (hit == settings_window && inside(cursor_x, cursor_y, wx + 22, wy + 334, 148, 32)) {
+                    keyboard_debug_set(!keyboard_debug_enabled());
+                    lunsole_notify(keyboard_debug_enabled() ? "Keyboard debug ON" : "Keyboard debug OFF");
+                    invalidate_window(settings_window);
                 }
-            } else {
+            } else if (!app_active) {
                 uint8_t found = 0;
                 for (uint32_t i = 0; i < 4; i++) {
                     if (inside(cursor_x, cursor_y, 20, 64 + (int32_t)i * 105, 70, 70)) {
@@ -902,32 +1127,45 @@ void gui_mouse_event(int32_t dx, int32_t dy, uint8_t buttons)
 
 void gui_key_event(char character)
 {
+    if ((uint8_t)character == KEY_SUPER) {
+        menu_open ^= 1;
+        invalidate(MENU_X, MENU_Y, MENU_WIDTH, MENU_HEIGHT);
+        return;
+    }
     const struct WmWindow *window = wm_get(&native_wm, console_window);
     if (window && !window->minimized && native_wm.focused == console_window && !menu_open) {
-        uint32_t old_column = lunsole_cursor_column();
-        uint32_t old_row = lunsole_cursor_row();
         lunsole_input(character);
-        if (character == '\n') {
-            invalidate(window->x + 12, window->y + 46, WINDOW_WIDTH - 24, WINDOW_HEIGHT - 58);
-        } else {
-            uint32_t new_column = lunsole_cursor_column();
-            if (old_column != new_column) {
-                uint32_t left = old_column < new_column ? old_column : new_column;
-                uint32_t right = old_column > new_column ? old_column : new_column;
-                invalidate(window->x + 22 + (int32_t)left * 12, window->y + 56 + (int32_t)old_row * 18,
-                           (int32_t)(right - left + 1) * 12, 18);
-            }
-        }
+        invalidate(window->x + 12, window->y + 46, WINDOW_WIDTH - 24, WINDOW_HEIGHT - 58);
     }
 }
 
 void gui_update(uint32_t ticks, uint32_t seconds)
 {
     uint32_t minute = seconds / 60;
-    (void)ticks;
+    uint32_t flags;
+    if ((alarm_state.flags & CLOCK_ALARM_ARMED) && alarm_offset != clock_display_offset) {
+        alarm_offset = clock_display_offset;
+        (void)alarms_set_alarm(&alarm_state, alarm_state.alarm_target, display_clock_seconds(seconds, clock_display_offset), ticks);
+    }
+    flags = alarms_update(&alarm_state, ticks);
+    if (flags != shown_alarm_flags) { shown_alarm_flags = flags; invalidate(ALARM_X, TASK_BUTTON_Y, 232, 32); }
+    speaker((uint8_t)((flags & (CLOCK_ALARM_RING | CLOCK_TIMER_RING)) && ((ticks / 50U) & 1U) == 0));
+    if (!network_known || (uint32_t)(ticks - network_checked_tick) >= 500U) {
+        uint8_t link = e1000_link_up();
+        if (!network_known || link != network_link) invalidate(NET_X, TASKBAR_Y + 18, 18, 17);
+        network_link = link;
+        network_known = 1;
+        network_checked_tick = ticks;
+    }
+    if (shown_keyboard_irq != keyboard_irq_count() || shown_keyboard_drop != keyboard_drop_count()) {
+        shown_keyboard_irq = keyboard_irq_count();
+        shown_keyboard_drop = keyboard_drop_count();
+        invalidate_window(settings_window);
+    }
     if (minute != shown_minute) {
         shown_minute = minute;
-        invalidate(938, 735, 60, 14);
+        invalidate(CLOCK_X, TASK_TEXT_Y, 60, 14);
+        invalidate_window(settings_window);
     }
     while (dirty_count) {
         struct rectangle rect = dirty_rects[--dirty_count];
@@ -941,6 +1179,16 @@ static void app_poll(void)
     char character;
     while (mouse_pop_event(&event)) gui_mouse_event(event.dx, event.dy, event.buttons);
     while (keyboard_pop_char(&character)) {
+        if ((uint8_t)character == KEY_SUPER) { gui_key_event(character); continue; }
+        if (native_over_app && !menu_open) {
+            if (character == '\x1b') { native_over_app = 0; invalidate(0, 0, WIDTH, HEIGHT); }
+            else gui_key_event(character);
+            continue;
+        }
+        if (menu_open) {
+            if (character == '\x1b') { menu_open = 0; invalidate(MENU_X, MENU_Y, MENU_WIDTH, MENU_HEIGHT); }
+            continue;
+        }
         uint8_t next = (uint8_t)((app_key_head + 1) & 63);
         if (character == '\x1b') app_exit_requested = 1;
         if (next != app_key_tail) {
@@ -948,6 +1196,7 @@ static void app_poll(void)
             app_key_head = next;
         }
     }
+    lunsole_keyboard_debug_service();
     gui_update(timer_get_ticks(), timer_get_seconds());
 }
 
@@ -1011,13 +1260,13 @@ void gui_app_suspend(void)
     saved_layer_ready = app_layer_ready;
     saved_has_pixels = app_has_pixels;
     saved_bounds = app_bounds;
-    if (app_layer_ready) copy_pixels((void *)0x01600000, app_layer, FRAME_PIXELS);
+    if (app_layer_ready) copy_pixels((void *)0x02C00000, app_layer, FRAME_PIXELS);
     if (app_has_pixels) invalidate(app_bounds.left, app_bounds.top, app_bounds.right - app_bounds.left, app_bounds.bottom - app_bounds.top);
 }
 
 void gui_app_resume(void)
 {
-    if (saved_layer_ready) copy_pixels(app_layer, (const void *)0x01600000, FRAME_PIXELS);
+    if (saved_layer_ready) copy_pixels(app_layer, (const void *)0x02C00000, FRAME_PIXELS);
     app_active = 1;
     app_layer_ready = saved_layer_ready;
     app_has_pixels = saved_has_pixels;
