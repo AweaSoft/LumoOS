@@ -16,13 +16,13 @@ sudo apt install nasm python3 gcc binutils qemu-system-x86
 ./build-qemu.sh
 ```
 
-Результат — `LumoOS-xHCI-SuperT-QEMU-only.img` в текущем каталоге.
+Результат — `LumoOS.img` в текущем каталоге.
 Скрипт собирает в отдельном временном каталоге и **не перезаписывает**
 существующий файл результата. Суффикс имени подчёркивает экспериментальный
 статус; это такой же тип BIOS USB-образа, а не UEFI-образ.
 
 В выполненной контрольной сборке SHA-256 результата совпал с переданным
-`LumoOS-System-Power-CD-Test.img`:
+`LumoOS.img`:
 
 ```text
 f5a118a53d8044b38262ad1701251be39d478cc864cae80fc555be8d0a04ffd7
