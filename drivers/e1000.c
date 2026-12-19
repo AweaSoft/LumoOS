@@ -1,5 +1,6 @@
 #include <stdint.h>
 #include "e1000.h"
+#include "netrtl.h"
 #include "pci.h"
 
 #define RX_COUNT 32U
@@ -245,6 +246,7 @@ int32_t e1000_init(void)
 
 int32_t e1000_status(void)
 {
+    if (netrtl) return E1000_OK;
     return init_result;
 }
 
@@ -255,12 +257,14 @@ uint8_t e1000_irq_line(void)
 
 void e1000_get_mac(uint8_t *destination)
 {
+    if (netrtl) { netrtl->mac(destination); return; }
     if (destination == 0) return;
     for (uint32_t i = 0; i < 6; i++) destination[i] = mac[i];
 }
 
 int32_t e1000_send_packet(uint8_t *data, uint16_t length)
 {
+    if (netrtl) return netrtl->send(data,length);
     uint32_t index;
     if (!ready) return E1000_NOT_READY;
     if (data == 0 || length < 14 || length > 1514) return E1000_BAD_PACKET;
@@ -280,6 +284,7 @@ int32_t e1000_send_packet(uint8_t *data, uint16_t length)
 
 int32_t e1000_tx_complete(void)
 {
+    if (netrtl) return netrtl->complete();
     if (!ready || !tx_submitted) return 0;
     return (tx_ring[tx_last].status & 1U) != 0;
 }
@@ -313,6 +318,7 @@ void e1000_handle_irq(void)
 
 int32_t e1000_receive_packet(uint8_t *buffer, uint16_t capacity)
 {
+    if (netrtl) return netrtl->receive(buffer,capacity);
     uint32_t flags;
     int32_t length = 0;
     if (!ready) return E1000_NOT_READY;
@@ -332,11 +338,13 @@ int32_t e1000_receive_packet(uint8_t *buffer, uint16_t capacity)
 
 uint32_t e1000_rx_count(void)
 {
+    if (netrtl) return netrtl->rx_count();
     return received;
 }
 
 uint32_t e1000_rx_dropped(void)
 {
+    if (netrtl) return netrtl->rx_dropped();
     return dropped;
 }
 
@@ -347,5 +355,6 @@ uint32_t e1000_irq_count(void)
 
 uint8_t e1000_link_up(void)
 {
+    if (netrtl) return netrtl->link();
     return ready && (read_reg(REG_STATUS) & 2U) != 0;
 }

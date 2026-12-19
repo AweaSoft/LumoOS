@@ -5,7 +5,7 @@ import struct
 root = Path(__file__).resolve().parent.parent
 boot = (root / 'boot/boot.asm').read_text()
 linker = (root / 'kernel/linker.ld').read_text()
-run = (root / 'run.sh').read_text()
+run = (root / 'tools/compile-iso-components.sh').read_text()
 packet = re.search(r'align\s+4,\s*db\s+0\s*disk_packet:\s*db\s+0x10\s*db\s+0\s*dw\s+(\d+)\s*dw\s+(0x[0-9a-fA-F]+)\s*dw\s+(0x[0-9a-fA-F]+)\s*dq\s+(\d+)', boot)
 reads = re.search(r'reads_left\s+db\s+(\d+)', boot)
 if not packet or not reads:
@@ -18,21 +18,21 @@ count = int(reads.group(1))
 start = segment * 16 + offset
 end = start + sectors * count * 512
 checks = {
-    'disk geometry': (sectors, count, start, lba, end) == (64, 4, 0x10000, 1, 0x30000),
+    'disk geometry': (sectors, count, start, lba, end) == (64, 5, 0x10000, 1, 0x38000),
     '64 KiB boundaries': all((start + i * sectors * 512) >> 16 == (start + (i + 1) * sectors * 512 - 1) >> 16 for i in range(count)),
     'read size reset': bool(re.search(r'mov\s+word\s+\[disk_packet\s*\+\s*2\],\s*64', boot)),
     'segment step': bool(re.search(r'add\s+word\s+\[disk_packet\s*\+\s*6\],\s*0x0*800', boot)),
     'LBA step': bool(re.search(r'add\s+dword\s+\[disk_packet\s*\+\s*8\],\s*64', boot)),
-    'linker limit': bool(re.search(r'ASSERT\s*\(\s*__kernel_file_end\s*<=\s*0x30000\b', linker)),
-    'DMA start': bool(re.search(r'\.dma_buffer\s+0x0*30000\b', linker)),
-    'build limit': bool(re.search(r'\bgt\s+131072\b', run)),
-    'image size': bool(re.search(r'dd\s+if=/dev/zero\s+of=lumo\.img\s+bs=512\s+count=257\b', run)),
+    'linker limit': bool(re.search(r'ASSERT\s*\(\s*__kernel_file_end\s*<=\s*0x38000\b', linker)),
+    'DMA start': bool(re.search(r'\.dma_buffer\s+0x0*600000\b', linker)),
+    'build limit': bool(re.search(r'\bgt\s+163840\b', run)),
+    'USB pack LBAs': all(x in (root / 'tools/make_usb_boot.py').read_text() for x in ('HEADER_LBA=321', 'PACK_LBA=322')),
 }
 for name, passed in checks.items():
     print(('PASS ' if passed else 'FAIL ') + name)
 if not all(checks.values()):
     raise SystemExit(1)
-for name, limit in [('boot.bin', 512), ('kernel.bin', sectors * count * 512), ('lumo.img', (sectors * count + 1) * 512)]:
+for name, limit in [('boot.bin', 512), ('kernel.bin', sectors * count * 512)]:
     path = root / name
     if path.exists():
         size = path.stat().st_size

@@ -4,6 +4,8 @@
 #include <string.h>
 #include "../apps/lunsole.c"
 
+int bios_memory_mib(uint32_t *mib) { *mib=123; return 1; }
+const struct RtlApi *netrtl;
 static int mock_http;
 static int mock_calls;
 void gui_invalidate_console(void) {}
@@ -14,6 +16,8 @@ uint32_t timer_get_ticks(void) { return 0; }
 uint32_t timer_get_seconds(void) { return 0; }
 uint8_t keyboard_pop_char(char *c) { *c = ' '; return 1; }
 int32_t keyboard_reboot(void) { return -1; }
+int32_t power_shutdown(void) { return -1; }
+int32_t power_reboot(void) { return -1; }
 void keyboard_debug_set(uint8_t enabled) { (void)enabled; }
 uint8_t keyboard_debug_take(uint8_t *s, uint8_t *c) { (void)s; (void)c; return 0; }
 uint8_t keyboard_debug_enabled(void) { return 0; }
@@ -98,6 +102,20 @@ int main(void)
     reset_screen(); type_command("grep even /d/a"); assert(screen_has("seven") && screen_has("eleven") && !screen_has("twelve"));
     reset_screen(); type_command("hexdump /d/sub/b"); assert(screen_has("69 6E 73 69 64 65"));
     reset_screen(); type_command("df"); assert(screen_has("RAM disk used:"));
+    type_command("cd /d"); assert(!strcmp(shell_cwd,"/d"));
+    type_command("mkdir new"); type_command("echo test > new/a");
+    assert(fs_read("/d/new/a",buf,sizeof(buf))==4 && !memcmp(buf,"test",4));
+    type_command("cp a new/copy"); assert(fs_read("/d/new/copy",buf,3)==3&&!memcmp(buf,"one",3));
+    type_command("mv new/copy new/moved"); assert(fs_read("/d/new/moved",buf,3)==3);
+    reset_screen(); type_command("tree new"); assert(screen_has("/d/new") && screen_has("moved"));
+    file("/d/test.SH","echo done > sub/out\n");
+    assert(lunsole_run_script("test.SH")==0 && fs_read("/d/sub/out",buf,4)==4 && !memcmp(buf,"done",4));
+    type_command("cd new/../sub"); assert(!strcmp(shell_cwd,"/d/sub"));
+    type_command("cd .."); assert(!strcmp(shell_cwd,"/d"));
+    type_command("cd /nonexistent"); assert(!strcmp(shell_cwd,"/d"));
+    type_command("rmdir ."); assert(fs_list("/d")!=0);
+    type_command("cd /"); assert(!strcmp(shell_cwd,"/"));
+    reset_screen(); type_command("mem"); assert(screen_has("BIOS usable RAM: 123 MiB"));
     reset_screen(); type_command("ping 1.2.3.4"); assert(screen_has("Not implemented"));
     file("/s.SH", "echo SCRIPT\r\ncp /d/a /d/c\r\n  \r\nhostname\r\n");
     assert(lunsole_run_script("/s.SH") == 0 && fs_read("/d/c", 0, 0) == 0);

@@ -32,6 +32,8 @@ static uint8_t caps_lock;
 static uint8_t control;
 static uint8_t extended;
 static uint8_t super_pressed;
+static uint8_t super_t_down;
+static uint8_t enter_break;
 static uint8_t pause_bytes;
 static volatile char queue[64];
 static volatile uint8_t queue_head;
@@ -141,6 +143,8 @@ uint8_t keyboard_init(void)
     control = 0;
     extended = 0;
     super_pressed = 0;
+    super_t_down = 0;
+    enter_break = 0;
     pause_bytes = 0;
     queue_head = 0; queue_tail = 0;
     irq_count = 0; drop_count = 0; debug_drop_count = 0;
@@ -202,14 +206,12 @@ uint8_t keyboard_pop_char(char *character)
     return available;
 }
 
+static void keyboard_decode_scancode(uint8_t code);
+
 void keyboard_handle_irq(void)
 {
     uint8_t status = inb(0x64);
     uint8_t code;
-    uint8_t released;
-    uint8_t shift;
-    char character;
-
     irq_count++;
     if ((status & 0x01) == 0 || (status & 0x20) != 0) return;
     code = inb(0x60);
@@ -219,6 +221,22 @@ void keyboard_handle_irq(void)
         else { debug_status[debug_head] = status; debug_code[debug_head] = code; debug_head = next; }
     }
     if (status & 0xC0U) return;
+    keyboard_decode_scancode(code);
+}
+
+/* Also used by the QEMU-only USB-HID experiment, outside the IRQ handler. */
+void keyboard_feed_scancode(uint8_t code)
+{
+    uint32_t flags = lock_irq();
+    keyboard_decode_scancode(code);
+    unlock_irq(flags);
+}
+
+static void keyboard_decode_scancode(uint8_t code)
+{
+    uint8_t released;
+    uint8_t shift;
+    char character;
     if (pause_bytes != 0) {
         pause_bytes--;
         return;
@@ -232,6 +250,11 @@ void keyboard_handle_irq(void)
         extended = 1;
         return;
     }
+    if (code == 0xF0) { enter_break = 1; return; }
+    if (enter_break) {
+        enter_break = 0;
+        if (code == 0x5A) { extended = 0; return; }
+    }
     if (extended != 0) {
         uint8_t key = 0;
         extended = 0;
@@ -243,6 +266,7 @@ void keyboard_handle_irq(void)
             return;
         }
         if (code & 0x80) return;
+        if (code == 0x1C || code == 0x5A) { enqueue('\n'); return; }
         if (code == 0x4B) key = KEY_LEFT;
         else if (code == 0x4D) key = KEY_RIGHT;
         else if (code == 0x48) key = KEY_UP;
@@ -259,6 +283,11 @@ void keyboard_handle_irq(void)
 
     released = code & 0x80;
     code &= 0x7F;
+    if (code == 0x14) { /* T on PS/2 Set 1; the controller translates Set 2. */
+        if (released) { super_t_down = 0; return; }
+        if (super_t_down) return;
+        if (super_pressed) { super_t_down = 1; enqueue((char)KEY_SUPER_T); return; }
+    }
     if (code == 0x2A) {
         left_shift = released == 0;
         return;
@@ -294,7 +323,7 @@ void keyboard_handle_irq(void)
         enqueue('\b');
         return;
     }
-    if (code == 0x1C) {
+    if (code == 0x1C || code == 0x5A) {
         enqueue('\n');
         return;
     }

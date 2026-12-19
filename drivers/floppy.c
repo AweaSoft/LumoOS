@@ -95,8 +95,14 @@ void floppy_handle_irq(void)
     irq_count++;
 }
 
+static uint8_t usb_pack_ready(void)
+{
+    return *(volatile uint32_t *)0x6810U == 0x4253554cU;
+}
+
 void floppy_stop(void)
 {
+    if (usb_pack_ready()) return;
     outb(FDC_DOR, 0x0C);
     motor_on = 0;
 }
@@ -182,6 +188,13 @@ int32_t floppy_read_sector(uint32_t lba, uint8_t *buffer)
     int32_t result;
 
     if (buffer == 0 || lba >= FLOPPY_SECTORS) return FLOPPY_IO_ERROR;
+    if (usb_pack_ready()) {
+        uint32_t sectors = *(volatile uint16_t *)0x6814U;
+        if (sectors < 33U || sectors > 640U) return FLOPPY_IO_ERROR;
+        const uint8_t *source = (const uint8_t *)(uintptr_t)(0x40000U + lba * 512U);
+        for (uint32_t i = 0; i < 512; i++) buffer[i] = lba < sectors ? source[i] : 0;
+        return FLOPPY_OK;
+    }
     result = initialize();
     if (result != FLOPPY_OK) return result;
     cylinder = (uint8_t)(lba / 36);

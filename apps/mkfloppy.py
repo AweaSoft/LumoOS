@@ -20,8 +20,8 @@ def set_fat_entry(fat, cluster, value):
 
 
 def main():
-    if len(sys.argv) not in (6, 7, 8, 9, 10, 11, 12, 13, 14, 15):
-        raise SystemExit('Usage: python3 apps/mkfloppy.py HELLO WINDOW FILEMAN LEXT [LIBO MINES LUMTAB TABPOINT CALC CLOCK NETCFG VIEWER IMGDEC] image.img')
+    if len(sys.argv) not in (6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17):
+        raise SystemExit('Usage: python3 apps/mkfloppy.py HELLO WINDOW FILEMAN LEXT [LIBO MINES LUMTAB TABPOINT CALC CLOCK NETCFG VIEWER IMGDEC NETRTL XHCILAB] image.img')
     entries = []
     files = [(sys.argv[1], b'HELLO   LXE'), (sys.argv[2], b'WINDOW  LXE'), (sys.argv[3], b'FILEMAN LXE'), (sys.argv[4], b'LEXT    LXE')]
     if len(sys.argv) >= 7:
@@ -42,6 +42,10 @@ def main():
         files.append((sys.argv[12], b'VIEWER  LXE'))
     if len(sys.argv) >= 15:
         files.append((sys.argv[13], b'IMGDEC  MOD'))
+    if len(sys.argv) >= 16:
+        files.append((sys.argv[14], b'NETRTL  MOD'))
+    if len(sys.argv) >= 17:
+        files.append((sys.argv[15], b'XHCILAB MOD'))
     for path, name in files:
         with open(path, 'rb') as source:
             data = source.read()

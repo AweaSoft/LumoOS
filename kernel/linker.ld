@@ -15,7 +15,7 @@ SECTIONS
     .data : { *(.data*) } :data
     __kernel_file_end = .;
 
-    .dma_buffer 0x00030000 (NOLOAD) :
+    .dma_buffer 0x00600000 (NOLOAD) :
     {
         *(.dma_buffer)
     } :data
@@ -48,6 +48,10 @@ SECTIONS
         . += 0x10000;
     } :data
 
+    .network_rtl 0x01700000 (NOLOAD) : { . += 0x10000; } :data
+
+    .xhci_lab 0x01800000 (NOLOAD) : { . += 0x80000; } :data
+
     .snapshot 0x01A00000 (NOLOAD) :
     {
         *(.snapshot)
@@ -65,7 +69,7 @@ SECTIONS
     .image_codec 0x03000000 (NOLOAD) : { . += 0x1000000; } :data
 
     ASSERT(SIZEOF(.snapshot) <= 0x110000, "Snapshot buffer too large")
-    ASSERT(__kernel_file_end <= 0x30000, "Kernel file exceeds 256 loaded sectors or overlaps DMA")
+    ASSERT(__kernel_file_end <= 0x38000, "Kernel file exceeds 320 loaded sectors")
     ASSERT(SIZEOF(.dma_buffer) <= 0x10000, "DMA buffer exceeds reserved region")
     ASSERT(SIZEOF(.floppy_buffer) <= 0x100000, "Floppy buffer exceeds reserved memory")
     ASSERT(SIZEOF(.fs_pool) <= 0x100000, "File pool exceeds reserved memory")

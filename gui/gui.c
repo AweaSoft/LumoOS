@@ -8,6 +8,7 @@
 #include "../apps/lunsole.h"
 #include "../drivers/mouse.h"
 #include "../drivers/keyboard.h"
+#include "../drivers/power.h"
 #include "../drivers/timer.h"
 #include "../drivers/storage.h"
 #include "../drivers/e1000.h"
@@ -138,11 +139,6 @@ static const uint32_t image_palette[16] = {
     0x00687864U, 0x0098C07CU, 0x0068AC40U, 0x00C0E0A8U,
     0x00F07440U, 0x00D4AC28U, 0x00F8DC48U, 0x00FCFCECU
 };
-
-static void outw(uint16_t port, uint16_t value)
-{
-    __asm__ volatile ("outw %0, %1" : : "a"(value), "Nd"(port));
-}
 
 static void copy_pixels(void *destination, const void *source, uint32_t count)
 {
@@ -830,14 +826,6 @@ static uint8_t inside(int32_t x, int32_t y, int32_t left, int32_t top, int32_t w
     return x >= left && x < left + width && y >= top && y < top + height;
 }
 
-static void shutdown(void)
-{
-    outw(0x604, 0x2000);
-    outw(0xB004, 0x2000);
-    __asm__ volatile ("cli");
-    for (;;) __asm__ volatile ("hlt");
-}
-
 static uint8_t same_name_ignore_case(const char *left, const char *right)
 {
     while (*left != '\0' && *right != '\0') {
@@ -1022,7 +1010,9 @@ void gui_mouse_event(int32_t dx, int32_t dy, uint8_t buttons)
                 native_over_app = 0;
                 menu_launch((uint32_t)item);
                 return;
-            } else if (item == 4) shutdown();
+            } else if (item == 4) {
+                if (power_shutdown() != 0) menu_error("Shutdown failed: ACPI unsupported");
+            }
         } else if (inside(cursor_x, cursor_y, 160, TASK_BUTTON_Y, 310, 32)) {
             uint32_t index = (uint32_t)(cursor_x - 160) / 160;
             WmHandle handle = index == 0 ? console_window : settings_window;
@@ -1127,6 +1117,12 @@ void gui_mouse_event(int32_t dx, int32_t dy, uint8_t buttons)
 
 void gui_key_event(char character)
 {
+    if ((uint8_t)character == KEY_SUPER_T) {
+        if (menu_open) { menu_open = 0; invalidate(MENU_X, MENU_Y, MENU_WIDTH, MENU_HEIGHT); }
+        if (app_active) native_over_app = 1;
+        open_system_window(1);
+        return;
+    }
     if ((uint8_t)character == KEY_SUPER) {
         menu_open ^= 1;
         invalidate(MENU_X, MENU_Y, MENU_WIDTH, MENU_HEIGHT);
@@ -1173,13 +1169,15 @@ void gui_update(uint32_t ticks, uint32_t seconds)
     }
 }
 
+void xhci_lab_tick(void);
 static void app_poll(void)
 {
+    xhci_lab_tick();
     struct mouse_event event;
     char character;
     while (mouse_pop_event(&event)) gui_mouse_event(event.dx, event.dy, event.buttons);
     while (keyboard_pop_char(&character)) {
-        if ((uint8_t)character == KEY_SUPER) { gui_key_event(character); continue; }
+        if ((uint8_t)character == KEY_SUPER || (uint8_t)character == KEY_SUPER_T) { gui_key_event(character); continue; }
         if (native_over_app && !menu_open) {
             if (character == '\x1b') { native_over_app = 0; invalidate(0, 0, WIDTH, HEIGHT); }
             else gui_key_event(character);

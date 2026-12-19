@@ -8,8 +8,20 @@ _start:
     cli
     mov ax, 0x1000
     mov ds, ax
+    mov [usb_boot_drive - _start], dl
     xor ax, ax
     mov es, ax
+    ; ISO preloader has already loaded the FAT12 pack in RAM.
+    cmp dword [es:0x6818], 0x314f5349 ; ISO1
+    jne .usb_pack
+    mov dword [es:0x6818], 0
+    cmp dword [es:0x6810], 0x4253554c
+    je .pack_ready
+.usb_pack:
+    mov dword [es:0x6810], 0
+    sti
+    call load_usb_programs
+.pack_ready:
     sti
     mov si, config_packet - _start
     mov dl, 0x81
@@ -41,6 +53,75 @@ _start:
     cmp word [es:0x6a08], 0xfe01
     jne mode_search
     mov byte [wide - _start], 1
+; Optional read-only program pack on the BIOS boot disk. The image builder
+; puts a 512-byte header at LBA 321 followed by a bounded FAT12 prefix.
+; Only publish the RAM marker when every sector was read successfully.
+load_usb_programs:
+    mov word [usb_packet - _start + 2], 1
+    mov dword [usb_packet - _start + 8], 321
+    mov si, usb_packet - _start
+    mov dl, [usb_boot_drive - _start]
+    mov ah, 0x42
+    push ds
+    int 0x13
+    pop ds
+    jc .done
+    mov ax, 0x3f00
+    mov es, ax
+    cmp dword [es:0], 0x4f4d554c  ; LUMO
+    jne .done
+    cmp dword [es:4], 0x31425355  ; USB1
+    jne .done
+    mov cx, [es:8]
+    cmp cx, 33
+    jb .done
+    cmp cx, 640                  ; do not cross 0x90000
+    ja .done
+    mov [usb_remaining - _start], cx
+    mov [usb_total - _start], cx
+    ; INT 12h returns conventional RAM in KiB. Check the entire buffer.
+    push ds
+    int 0x12
+    pop ds
+    shl ax, 6                    ; paragraphs
+    mov bx, [usb_total - _start]
+    shl bx, 5                    ; 512 bytes = 32 paragraphs
+    add bx, 0x4000
+    cmp ax, bx
+    jb .done
+    mov word [usb_packet - _start + 6], 0x4000
+    mov dword [usb_packet - _start + 8], 322
+.read:
+    mov ax, [usb_remaining - _start]
+    cmp ax, 64
+    jbe .size_ready
+    mov ax, 64
+.size_ready:
+    mov [usb_transfer - _start], ax
+    mov [usb_packet - _start + 2], ax
+    mov si, usb_packet - _start
+    mov dl, [usb_boot_drive - _start]
+    mov ah, 0x42
+    push ds
+    int 0x13
+    pop ds
+    jc .done
+    mov ax, [usb_transfer - _start]
+    sub [usb_remaining - _start], ax
+    movzx eax, ax
+    add [usb_packet - _start + 8], eax
+    shl ax, 5
+    add [usb_packet - _start + 6], ax
+    cmp word [usb_remaining - _start], 0
+    jne .read
+    xor ax, ax
+    mov es, ax
+    mov dword [es:0x6810], 0x4253554c ; LUSB
+    mov ax, [usb_total - _start]
+    mov [es:0x6814], ax
+.done:
+    ret
+
 mode_search:
     xor ax, ax
     mov es, ax
@@ -208,6 +289,16 @@ modes_left dw 0
 candidate dw 0
 video_message db 'VBE fail',0
 a20_message db 'A20 error',0
+usb_boot_drive db 0
+usb_remaining dw 0
+usb_total dw 0
+usb_transfer dw 0
+align 4
+usb_packet:
+    db 0x10,0
+    dw 1
+    dw 0,0x3f00
+    dq 321
 align 4
 config_packet:
     db 0x10,0

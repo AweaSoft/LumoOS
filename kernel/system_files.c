@@ -19,11 +19,13 @@ int32_t system_files_init(int32_t snapshot_result)
     static const char *const dirs[] = {"/System", "/Programs", "/Scripts", "/Home", "/Temp", "/Home/docs", "/Home/games", "/Home/backgrounds"};
     static const char *const paths[] = {"/System/settings.SF", "/System/version.SF", "/System/users.SF", "/Scripts/startup.SH", "/Scripts/cleanup.SH", "/Scripts/game.SH", "/Temp/temp.txt"};
     static const char *const texts[] = {"wallpaper=0x0016301E\n", "version=Lumo OS v1.0\n", "user=root\n", "echo Welcome to Lumo OS\n", "rm /Temp/temp.txt\n", "echo Start Mines from Programs\n", ""};
-    static const char *const names[] = {"FILEMAN.LXE", "LEXT.LXE", "LUMTAB.LXE", "MINES.LXE", "LIBO.LXE", "CALC.LXE", "CLOCK.LXE", "NETCFG.LXE", "VIEWER.LXE", "IMGDEC.MOD"};
-    static const char *const targets[] = {"/Programs/fileman.lxe", "/Programs/lext.lxe", "/Programs/lumtab.lxe", "/Programs/mines.lxe", "/Programs/libo.lxe", "/Programs/calc.lxe", "/Programs/clock.lxe", "/Programs/netcfg.lxe", "/Programs/viewer.lxe", "/Programs/imgdec.mod"};
+    static const char *const names[] = {"FILEMAN.LXE", "LEXT.LXE", "LUMTAB.LXE", "MINES.LXE", "LIBO.LXE", "CALC.LXE", "CLOCK.LXE", "NETCFG.LXE", "VIEWER.LXE", "IMGDEC.MOD", "NETRTL.MOD", "XHCILAB.MOD"};
+    static const char *const targets[] = {"/Programs/fileman.lxe", "/Programs/lext.lxe", "/Programs/lumtab.lxe", "/Programs/mines.lxe", "/Programs/libo.lxe", "/Programs/calc.lxe", "/Programs/clock.lxe", "/Programs/netcfg.lxe", "/Programs/viewer.lxe", "/Programs/imgdec.mod", "/Programs/netrtl.mod", "/Programs/xhcilab.mod"};
     const Directory *root = fs_list("/");
     int32_t errors = 0;
-    if (snapshot_result < 0 || !root || root->file_count) return 0;
+    /* A USB boot pack can initialize a temporary RAM FS when no data disk is
+       available. Never treat an explicitly corrupt snapshot as an empty one. */
+    if ((snapshot_result < 0 && !(snapshot_result == -1 && *(volatile uint32_t *)0x6810U == 0x4253554cU)) || !root || root->file_count) return 0;
     for (uint32_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) if (fs_mkdir(dirs[i]) != FS_OK) errors++;
     for (uint32_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) if (put_file(paths[i], texts[i]) != FS_OK) errors++;
     for (uint32_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) if (fat12_import_as(names[i], targets[i]) != FS_OK) errors++;

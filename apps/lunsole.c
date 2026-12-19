@@ -5,13 +5,17 @@
 #include "../gui/gui.h"
 #include "../drivers/timer.h"
 #include "../kernel/fs.h"
+#include "../kernel/bios_memory.h"
 #include "../kernel/interrupts.h"
 #include "../kernel/snapshot.h"
 #include "../kernel/loader.h"
 #include "../kernel/fat12.h"
 #include "../drivers/floppy.h"
 #include "../drivers/keyboard.h"
+#include "../drivers/power.h"
 #include "../drivers/e1000.h"
+#include "../drivers/netrtl.h"
+#include "../drivers/pci.h"
 #include "../net/net.h"
 
 #define COLUMNS 46
@@ -152,6 +156,52 @@ static char *single_argument(char *text)
     return start;
 }
 
+/* Console-local current directory; kernel/apps continue using absolute paths. */
+static char shell_cwd[FS_PATH_MAX + 1] = "/";
+static int shell_path(const char *in,char out[FS_PATH_MAX+1])
+{
+    uint32_t n=1,i=0;out[0]='/';out[1]=0;
+    if(!in||!*in)return 0;
+    if(in[0]!='/') { while(shell_cwd[n]) {out[n]=shell_cwd[n];n++;} out[n]=0; }
+    while(in[i]) {
+        while(in[i]=='/')i++;
+        if(!in[i])break;
+        uint32_t begin=i;while(in[i]&&in[i]!='/')i++;
+        uint32_t len=i-begin;
+        if(len==1&&in[begin]=='.')continue;
+        if(len==2&&in[begin]=='.'&&in[begin+1]=='.'){
+            while(n>1&&out[n-1]!='/')n--;
+            if(n>1)n--;
+            out[n]=0;continue;
+        }
+        if(len>FS_NAME_MAX || n+(n>1?1:0)+len>FS_PATH_MAX)return 0;
+        if(n>1)out[n++]='/';
+        for(uint32_t j=0;j<len;j++)out[n++]=in[begin+j];
+        out[n]=0;
+    }
+    return 1;
+}
+static int cwd_or_ancestor(const char *p){
+    uint32_t i=0;while(p[i]&&p[i]==shell_cwd[i])i++;
+    return !p[i] && (i==1||!shell_cwd[i]||shell_cwd[i]=='/');
+}
+static int32_t shell_fs_create(const char *p){char b[256];return shell_path(p,b)?fs_create(b):FS_INVALID;}
+static int32_t shell_fs_mkdir(const char *p){char b[256];return shell_path(p,b)?fs_mkdir(b):FS_INVALID;}
+static int32_t shell_fs_write(const char *p,const void *d,uint32_t n){char b[256];return shell_path(p,b)?fs_write(b,d,n):FS_INVALID;}
+static int32_t shell_fs_read(const char *p,void *d,uint32_t n){char b[256];return shell_path(p,b)?fs_read(b,d,n):FS_INVALID;}
+static int32_t shell_fs_read_at(const char *p,uint32_t o,void *d,uint32_t n){char b[256];return shell_path(p,b)?fs_read_at(b,o,d,n):FS_INVALID;}
+static int32_t shell_fs_remove(const char *p){char b[256];return shell_path(p,b)?fs_remove(b):FS_INVALID;}
+static int32_t shell_fs_rmdir(const char *p){char b[256];if(!shell_path(p,b))return FS_INVALID;if(cwd_or_ancestor(b))return FS_BAD_MOVE;return fs_rmdir(b);}
+static int32_t shell_fs_move(const char *p,const char *q){char a[256],b[256];if(!shell_path(p,a)||!shell_path(q,b))return FS_INVALID;if(cwd_or_ancestor(a))return FS_BAD_MOVE;return fs_move(a,b);}
+static int32_t shell_fs_copy(const char *p,const char *q){char a[256],b[256];return shell_path(p,a)&&shell_path(q,b)?fs_copy(a,b):FS_INVALID;}
+static const Directory *shell_fs_list(const char *p){char b[256];return shell_path(p,b)?fs_list(b):0;}
+static void cd_command(char *argument)
+{
+    char path[256];const char *in=argument&&*argument?argument:"/";
+    if(!shell_path(in,path)||!fs_list(path)){print_text("Error: directory not found\n");return;}
+    for(uint32_t i=0;i<=FS_PATH_MAX;i++){shell_cwd[i]=path[i];if(!path[i])break;}
+}
+
 static void print_fs_error(int32_t error)
 {
     if (error == FS_NOT_FOUND) print_text("Error: file not found\n");
@@ -167,7 +217,7 @@ static void print_fs_error(int32_t error)
 
 static void list_files(const char *path)
 {
-    const Directory *directory = fs_list(path);
+    const Directory *directory = shell_fs_list(path);
     if (directory == 0) {
         print_text("Error: directory not found\n");
         return;
@@ -191,7 +241,7 @@ static void show_file(const char *name)
     int32_t count;
 
     do {
-        count = fs_read_at(name, offset, buffer, sizeof(buffer));
+        count = shell_fs_read_at(name, offset, buffer, sizeof(buffer));
         if (count < 0) {
             print_fs_error(count);
             return;
@@ -231,15 +281,15 @@ static void echo_command(char *text)
     while (end > text && end[-1] == ' ') end--;
     *end = '\0';
 
-    result = fs_create(name);
+    result = shell_fs_create(name);
     if (result == FS_OK) created = 1;
     else if (result != FS_EXISTS) {
         print_fs_error(result);
         return;
     }
-    result = fs_write(name, text, (uint32_t)(end - text));
+    result = shell_fs_write(name, text, (uint32_t)(end - text));
     if (result != FS_OK) {
-        if (created) fs_remove(name);
+        if (created) shell_fs_remove(name);
         print_fs_error(result);
     }
 }
@@ -253,8 +303,8 @@ static void file_command(char *argument, uint8_t command)
         print_text("Error: expected one file name\n");
         return;
     }
-    if (command == 0) result = fs_create(name);
-    else if (command == 1) result = fs_remove(name);
+    if (command == 0) result = shell_fs_create(name);
+    else if (command == 1) result = shell_fs_remove(name);
     else {
         show_file(name);
         return;
@@ -283,7 +333,11 @@ static void program_command(char *argument)
             return;
         }
     }
-    result = program_run_with_argument(name, parameter);
+    char full_name[FS_PATH_MAX+1];
+    if(!shell_path(name,full_name)) { print_text("Error: invalid path\n"); return; }
+    char full_parameter[FS_PATH_MAX+1];
+    if (parameter && !shell_path(parameter,full_parameter)) { print_text("Error: invalid argument path\n"); return; }
+    result = program_run_with_argument(full_name, parameter ? full_parameter : 0);
     if (result == LXE_NOT_FOUND) print_text("Error: program not found\n");
     else if (result == LXE_BAD_FORMAT) print_text("Error: invalid LXE format\n");
     else if (result == LXE_BAD_ADDRESS) print_text("Error: invalid LXE load address\n");
@@ -394,6 +448,36 @@ static void print_hex_byte(uint8_t value)
     print_char(digits[value & 15]);
 }
 
+/* Read-only PCI inventory: helps identify the real USB controller without
+   resetting it or interrupting BIOS mouse/keyboard emulation. */
+static void usb_pci_command(void)
+{
+    struct PciDevice d;
+    uint32_t found = 0;
+    print_text("USB PCI controllers (vendor:device IF):\n");
+    for (uint32_t bus = 0; bus < 256; bus++) {
+        d.bus = (uint8_t)bus;
+        for (uint32_t slot = 0; slot < 32; slot++) {
+            d.slot = (uint8_t)slot; d.function = 0;
+            uint32_t first = pci_read32(&d, 0);
+            if ((first & 0xffffU) == 0xffffU) continue;
+            uint32_t funcs = (pci_read32(&d, 0x0c) & 0x00800000U) ? 8 : 1;
+            for (uint32_t fn = 0; fn < funcs; fn++) {
+                d.function = (uint8_t)fn;
+                uint32_t id = fn ? pci_read32(&d, 0) : first;
+                if ((id & 0xffffU) == 0xffffU) continue;
+                uint32_t cls = pci_read32(&d, 8);
+                if ((cls >> 16) != 0x0c03U) continue;
+                print_hex_byte((uint8_t)(id >> 8)); print_hex_byte((uint8_t)id);
+                print_char(':'); print_hex_byte((uint8_t)(id >> 24)); print_hex_byte((uint8_t)(id >> 16));
+                print_char(' '); print_hex_byte((uint8_t)(cls >> 8)); print_char('\n');
+                if (++found == 8) { print_text("(first 8)\n"); return; }
+            }
+        }
+    }
+    if (!found) print_text("None found\n");
+}
+
 static uint8_t is_gateway_reply(const uint8_t *packet, int32_t length, const uint8_t *mac)
 {
     static const uint8_t gateway[4] = { 10, 0, 2, 2 };
@@ -420,7 +504,7 @@ static void net_test(void)
     uint8_t reply = 0;
 
     if (status != E1000_OK) {
-        if (status == E1000_NOT_FOUND) print_text("E1000 not found\n");
+        if (status == E1000_NOT_FOUND) print_text("Network card not found\n");
         else if (status == E1000_BAD_BAR) print_text("E1000: unsupported MMIO BAR\n");
         else if (status == E1000_BAD_IRQ) print_text("E1000: unsupported IRQ\n");
         else if (status == E1000_RESET_TIMEOUT) print_text("E1000: reset timed out\n");
@@ -429,16 +513,16 @@ static void net_test(void)
         return;
     }
     e1000_get_mac(mac);
-    print_text("E1000 MAC ");
+    print_text(netrtl ? "RTL8139 MAC " : "E1000 MAC ");
     for (uint32_t i = 0; i < 6; i++) {
         if (i != 0) print_char(':');
         print_hex_byte(mac[i]);
     }
-    print_text(" IRQ ");
-    print_number(e1000_irq_line());
+    if (netrtl) print_text(" POLLING");
+    else { print_text(" IRQ "); print_number(e1000_irq_line()); }
     new_line();
     if (!e1000_link_up()) {
-        print_text("E1000: link down\n");
+        print_text("Network: link down\n");
         return;
     }
     while (e1000_receive_packet(net_packet, sizeof(net_packet)) > 0) {}
@@ -616,9 +700,9 @@ static void tree_command(const char *source)
     uint32_t lengths[FS_MAX_FILES + 1];
     uint32_t depth = 0, length = 0;
     const Directory *dir;
-    while (source[length] && length < FS_PATH_MAX) { path[length] = source[length]; length++; }
-    path[length] = 0;
-    if (source[length] || !length || !fs_list(path)) { print_text("Error: directory not found\n"); return; }
+    if (!shell_path(source,path)) { print_text("Error: invalid path\n"); return; }
+    while (path[length]) length++;
+    if (!length || !fs_list(path)) { print_text("Error: directory not found\n"); return; }
     lengths[0] = length;
     page_begin();
     page_text(path);
@@ -626,7 +710,7 @@ static void tree_command(const char *source)
     while (!page_cancelled) {
         const File *entry;
         uint32_t i;
-        dir = fs_list(path);
+        dir = shell_fs_list(path);
         if (!dir) { print_text("Error: directory changed\n"); return; }
         if (indexes[depth] >= dir->file_count) {
             if (!depth) break;
@@ -641,7 +725,10 @@ static void tree_command(const char *source)
         page_char('\n');
         if (!entry->is_directory || page_cancelled) continue;
         length = lengths[depth];
-        if (length > 1 && path[length - 1] != '/') path[length++] = '/';
+        if (length > 1 && path[length - 1] != '/') {
+            if (length >= FS_PATH_MAX) { print_text("Error: tree limit\n"); return; }
+            path[length++] = '/';
+        }
         for (i = 0; entry->name[i] && length < FS_PATH_MAX; i++) path[length++] = entry->name[i];
         if (entry->name[i] || depth == FS_MAX_FILES) { print_text("Error: tree limit\n"); return; }
         path[length] = 0;
@@ -663,7 +750,7 @@ static void page_range(uint32_t start, uint32_t end)
 
 static void text_view(const char *name, uint8_t mode, const char *needle)
 {
-    int32_t result = fs_read(name, view_data, sizeof(view_data));
+    int32_t result = shell_fs_read(name, view_data, sizeof(view_data));
     uint32_t size, start = 0, lines_seen = 0;
     if (result < 0) { print_fs_error(result); return; }
     size = (uint32_t)result;
@@ -701,7 +788,7 @@ static void text_view(const char *name, uint8_t mode, const char *needle)
 static void hexdump_command(const char *name)
 {
     static const char digits[] = "0123456789ABCDEF";
-    int32_t result = fs_read(name, view_data, sizeof(view_data));
+    int32_t result = shell_fs_read(name, view_data, sizeof(view_data));
     if (result < 0) { print_fs_error(result); return; }
     page_begin();
     for (uint32_t i = 0; i < (uint32_t)result && !page_cancelled; i += 8) {
@@ -742,7 +829,7 @@ static void wget_command(char *argument)
             if (*p || !*target) { print_text("Use wget URL file for this URL\n"); return; }
         }
     }
-    status = fs_read(target, 0, 0);
+    status = shell_fs_read(target, 0, 0);
     if (status >= 0 || status == FS_IS_DIR) { print_text("Error: destination exists\n"); return; }
     if (status != FS_NOT_FOUND) { print_fs_error(status); return; }
     print_text("HTTP: downloading...\n");
@@ -752,16 +839,17 @@ static void wget_command(char *argument)
     if (status != NET_OK) { print_text("Error: download failed, code "); print_number((uint32_t)(-status)); new_line(); return; }
     if (result.status[9] != '2') { print_text("Error: HTTP status not 2xx\n"); return; }
     if (result.truncated || result.body_length != result.body_total) { print_text("Error: download exceeds HTTP limit\n"); return; }
-    status = fs_create(target);
+    status = shell_fs_create(target);
     if (status != FS_OK) { print_fs_error(status); return; }
-    status = fs_write(target, view_data, result.body_length);
-    if (status != FS_OK) { fs_remove(target); print_fs_error(status); return; }
+    status = shell_fs_write(target, view_data, result.body_length);
+    if (status != FS_OK) { shell_fs_remove(target); print_fs_error(status); return; }
     print_text("Saved "); print_number(result.body_length); print_text(" bytes to "); print_text(target); new_line();
 }
 
 void lunsole_init(void)
 {
     history_count = 0;
+    shell_cwd[0]='/';shell_cwd[1]=0;
     reset_screen();
     print_text("Lunsole v0.1\nType help for commands\n");
     prompt();
@@ -779,8 +867,8 @@ int32_t lunsole_run_script(const char *path)
     int32_t count;
     uint32_t pos = 0, lines_count = 0;
     if (running || !path) return -1;
-    count = fs_read(path, script, 4096);
-    if (count < 0 || fs_read_at(path, 4096, script + 4096, 1) != 0) return -1;
+    count = shell_fs_read(path, script, 4096);
+    if (count < 0 || shell_fs_read_at(path, 4096, script + 4096, 1) != 0) return -1;
     script[count] = 0;
     while (pos < (uint32_t)count) {
         uint32_t start = pos, length;
@@ -841,7 +929,16 @@ static void execute(void)
 {
     new_line();
     if (equal(input, "help")) {
-        print_text("help clear time uptime reboot echo\nls mkdir touch cat rm cp mv rmdir\ntree head tail grep hexdump\nversion df mem hostname history !!\nkbd_status kbd_debug on|off\nrun run_script fileman savefs\nfloppy_ls floppy_load net_test\nhttp_get wget ping\n");
+        print_text("help clear cd pwd time reboot shutdown\nfiles: ls cat mkdir touch rm cp mv\nrmdir tree version df mem history\nusb_pci run fileman savefs net_test\nhttp_get wget ping\n");
+    } else if (equal(input, "cd")) {
+        cd_command(0);
+    } else if (starts_with(input, "cd ")) {
+        char *p=single_argument(input+3);
+        if(!p)print_text("Usage: cd path\n");else cd_command(p);
+    } else if (equal(input, "pwd")) {
+        print_text(shell_cwd);new_line();
+    } else if (equal(input, "usb_pci")) {
+        usb_pci_command();
     } else if (equal(input, "kbd_debug on")) {
         keyboard_debug_set(1);
         print_text("Keyboard debug ON (scancodes)\n");
@@ -860,7 +957,9 @@ static void execute(void)
     } else if (equal(input, "hostname")) {
         print_text("lumo-pc\n");
     } else if (equal(input, "mem")) {
-        print_text("Configured RAM: 64 MiB (QEMU)\n");
+        uint32_t mib;
+        if (bios_memory_mib(&mib)) { print_text("BIOS usable RAM: "); print_number(mib); print_text(" MiB\n"); }
+        else print_text("BIOS memory map unavailable\n");
     } else if (equal(input, "df")) {
         uint32_t used = fs_used_bytes();
         print_text("RAM disk used: "); print_number(used);
@@ -875,17 +974,17 @@ static void execute(void)
         uint8_t copy = input[0] == 'c';
         if (!two_arguments(input + 3, &source, &target)) print_text("Usage: cp|mv source destination\n");
         else {
-            int32_t result = copy ? fs_copy(source, target) : fs_move(source, target);
+            int32_t result = copy ? shell_fs_copy(source, target) : shell_fs_move(source, target);
             if (result != FS_OK) print_fs_error(result);
         }
     } else if (equal(input, "rmdir")) {
         print_text("Usage: rmdir path\n");
     } else if (starts_with(input, "rmdir ")) {
         char *path = single_argument(input + 6);
-        int32_t result = path ? fs_rmdir(path) : FS_INVALID;
+        int32_t result = path ? shell_fs_rmdir(path) : FS_INVALID;
         if (result != FS_OK) print_fs_error(result);
     } else if (equal(input, "tree")) {
-        tree_command("/");
+        tree_command(shell_cwd);
     } else if (starts_with(input, "tree ")) {
         char *path = single_argument(input + 5);
         if (path) tree_command(path);
@@ -914,8 +1013,10 @@ static void execute(void)
     } else if (equal(input, "clear")) {
         reset_screen();
     } else if (equal(input, "reboot")) {
-        keyboard_reboot();
+        power_reboot();
         print_text("Error: reboot failed\n");
+    } else if (equal(input, "shutdown")) {
+        if (power_shutdown() != 0) print_text("Error: shutdown unsupported or failed\n");
     } else if (equal(input, "fileman")) {
         if (program_run_builtin_fileman() != LXE_OK) print_text("Error: cannot start FileMan\n");
     } else if (equal(input, "savefs")) {
@@ -949,7 +1050,9 @@ static void execute(void)
         text[5] = '\0';
         print_text(text);
         new_line();
-    } else if (equal(input, "ls") || equal(input, "ls /")) {
+    } else if (equal(input, "ls")) {
+        list_files(shell_cwd);
+    } else if (equal(input, "ls /")) {
         list_files("/");
     } else if (starts_with(input, "ls ")) {
         char *path = single_argument(input + 3);
@@ -957,7 +1060,7 @@ static void execute(void)
         else print_text("Usage: ls /path\n");
     } else if (starts_with(input, "mkdir ")) {
         char *path = single_argument(input + 6);
-        int32_t result = path ? fs_mkdir(path) : FS_INVALID;
+        int32_t result = path ? shell_fs_mkdir(path) : FS_INVALID;
         if (result != FS_OK) print_fs_error(result);
     } else if (equal(input, "touch") || equal(input, "cat") || equal(input, "rm")) {
         print_text("Error: expected one file name\n");

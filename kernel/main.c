@@ -7,9 +7,12 @@
 #include "../drivers/mouse.h"
 #include "../drivers/keyboard.h"
 #include "../drivers/e1000.h"
+#include "../drivers/netrtl.h"
 #include "../gui/gui.h"
 #include "../net/net.h"
 
+int32_t xhci_lab_load(void);
+void xhci_lab_tick(void);
 static uint8_t splash_timer_failed;
 
 static void splash_wait(uint32_t start, uint32_t duration)
@@ -49,7 +52,10 @@ void main(void)
     fs_init();
     snapshot_result = snapshot_startup();
     defaults_result = system_files_init(snapshot_result);
+    if (e1000_status() != E1000_OK) (void)netrtl_load();
     net_config_load();
+    { int32_t caps=xhci_lab_load();
+      if(caps>0) { if(caps&1)mouse_ready=1; if(caps&2)keyboard_ready=1; } }
     gui_splash_progress(2);
     splash_wait(splash_start, 750);
 
@@ -67,6 +73,7 @@ void main(void)
     gui_update(timer_get_ticks(), timer_get_seconds());
 
     for (;;) {
+        xhci_lab_tick();
         while (mouse_pop_event(&event)) gui_mouse_event(event.dx, event.dy, event.buttons);
         while (keyboard_pop_char(&character)) gui_key_event(character);
         lunsole_keyboard_debug_service();

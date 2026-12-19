@@ -1,5 +1,6 @@
 #include <stdint.h>
 #include "virtio_rng.h"
+#include "rdrand.h"
 #include "pci.h"
 #include "timer.h"
 #include "../net/crypto.h"
@@ -133,7 +134,12 @@ int32_t crypto_random(uint8_t *buffer, uint32_t length)
         for (uint32_t i = 0; i < count; i++) buffer[offset + i] = entropy[i];
         offset += count;
     }
-    if (result != RANDOM_OK) { stop_device(); crypto_wipe(buffer, length); }
+    if (result != RANDOM_OK) {
+        stop_device();
+        crypto_wipe(buffer, length);
+        /* Do not treat RTC or timing as a substitute for cryptographic RNG. */
+        result = rdrand_fill(buffer, length) == 0 ? RANDOM_OK : RANDOM_UNAVAILABLE;
+    }
     crypto_wipe((void *)entropy, sizeof(entropy));
     busy = 0;
     return result;

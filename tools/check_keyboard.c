@@ -76,6 +76,23 @@ int main(void)
     irq_byte(0xe0, 0); irq_byte(0xdb, 0); assert(!keyboard_pop_char(&ch));
     irq_byte(0xe0, 0); irq_byte(0x5c, 0); assert((uint8_t)pop() == KEY_SUPER);
     irq_byte(0xe0, 0); irq_byte(0xdc, 0);
+    /* Super+T is global and typematic repeats must not emit extra events. */
+    irq_byte(0xe0, 0); irq_byte(0x5b, 0); assert((uint8_t)pop() == KEY_SUPER);
+    irq_byte(0x14, 0); irq_byte(0x14, 0); assert((uint8_t)pop() == KEY_SUPER_T);
+    irq_byte(0xe0, 0); irq_byte(0xdb, 0); irq_byte(0x14, 0); assert(!keyboard_pop_char(&ch));
+    irq_byte(0x94, 0); irq_byte(0x14, 0); assert(pop() == 'T'); irq_byte(0x94, 0);
+    irq_byte(0xe0, 0); irq_byte(0x5c, 0); assert((uint8_t)pop() == KEY_SUPER);
+    irq_byte(0x14, 0); assert((uint8_t)pop() == KEY_SUPER_T);
+    irq_byte(0x94, 0); irq_byte(0xe0, 0); irq_byte(0xdc, 0);
+    assert(!keyboard_pop_char(&ch));
+    /* Standard and keypad Enter; break sequences never emit an extra newline. */
+    irq_byte(0x1c, 0); irq_byte(0x9c, 0); assert(pop() == '\n'); assert(!keyboard_pop_char(&ch));
+    irq_byte(0xe0, 0); irq_byte(0x1c, 0); irq_byte(0xe0, 0); irq_byte(0x9c, 0);
+    assert(pop() == '\n'); assert(!keyboard_pop_char(&ch));
+    irq_byte(0x5a, 0); irq_byte(0xf0, 0); irq_byte(0x5a, 0);
+    assert(pop() == '\n'); assert(!keyboard_pop_char(&ch));
+    irq_byte(0xe0, 0); irq_byte(0x5a, 0); irq_byte(0xe0, 0); irq_byte(0xf0, 0); irq_byte(0x5a, 0);
+    assert(pop() == '\n'); assert(!keyboard_pop_char(&ch));
     keyboard_debug_set(1);
     irq_byte(0x30, 0);
     assert(keyboard_debug_take(&st, &code) && code == 0x30 && (st & 1));
